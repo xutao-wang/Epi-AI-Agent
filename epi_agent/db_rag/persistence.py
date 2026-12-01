@@ -4,6 +4,7 @@ from typing import Any
 from uuid import uuid4
 
 from db_rag.catalog import SchemaCatalog
+from db_rag.service.output_lineage import resolve_output_lineage
 from db_rag.service.dataset_naming import generate_dataset_name
 from graph.state import MetaKeys
 from utils.dataset_artifacts import (
@@ -138,63 +139,44 @@ def _sql_candidate_review_texts(
 def _projection_bindings(
     sql: str,
     selected_columns: list[dict[str, Any]],
+    *,
+    reference_columns: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     try:
         import sqlglot
-        from sqlglot import exp
-
         expression = sqlglot.parse_one(sql, dialect="duckdb")
+        # selected_columns contains allowed outputs, not the complete schema:
+        # using it as a schema would hide join/support columns inside CTEs.
+        # Include the complete catalog schema for join/support columns and
+        # unqualified names; output authorization is checked separately below.
+        outputs = resolve_output_lineage(expression, reference_columns=reference_columns)
     except Exception:
         return []
-    select = (
-        expression
-        if isinstance(expression, exp.Select)
-        else expression.find(exp.Select)
-    )
-    if select is None:
-        return []
-
-    table_names: dict[str, str] = {}
-    for table in expression.find_all(exp.Table):
-        physical = str(table.name or "").strip()
-        alias = str(table.alias_or_name or "").strip()
-        if physical:
-            table_names[physical.casefold()] = physical
-        if alias and physical:
-            table_names[alias.casefold()] = physical
 
     approved = [dict(column) for column in selected_columns]
     bindings: list[dict[str, Any]] = []
-    for position, projection in enumerate(select.expressions or []):
+    for position, output in enumerate(outputs):
         source_fields: list[dict[str, str]] = []
-        for source_column in projection.find_all(exp.Column):
-            source_name = str(source_column.name or "").strip()
-            raw_table = str(source_column.table or "").strip()
-            source_table = table_names.get(raw_table.casefold(), raw_table)
-            matches = [
-                column
+        for table, name in sorted(output.fields):
+            matches = {
+                tuple(str(column.get(key) or "").strip() for key in ("source", "table", "column"))
                 for column in approved
                 if str(column.get("column") or "").strip().casefold()
-                == source_name.casefold()
-                and (
-                    not source_table
-                    or str(column.get("table") or "").strip().casefold()
-                    == source_table.casefold()
-                )
-            ]
+                == name
+                and str(column.get("table") or "").strip().casefold() == table
+            }
             if len(matches) == 1:
-                matched = matches[0]
-                source_fields.append(
-                    {
-                        key: str(matched.get(key) or "").strip()
-                        for key in ("source", "table", "column")
-                        if str(matched.get(key) or "").strip()
-                    }
-                )
+                source_fields.append(dict(zip(("source", "table", "column"), next(iter(matches)), strict=True)))
+            else:
+                # An unresolved branch must not disappear from an output's
+                # metadata and leave behind one apparently valid source.
+                source_fields = []
+                break
         bindings.append(
             {
                 "position": position,
-                "sql_alias": str(projection.alias_or_name or "").strip(),
+                "sql_alias": output.alias,
+                "sql_expression": output.expression_sql,
                 "source_fields": source_fields,
             }
         )
@@ -209,7 +191,7 @@ def _reconcile_output_columns(
     sql: str,
 ) -> dict[str, Any]:
     physical = [str(column) for column in dataframe.columns]
-    bindings = _projection_bindings(sql, selected_columns)
+    bindings = _projection_bindings(sql, selected_columns, reference_columns=schema_catalog.field_references())
     sources: dict[str, dict[str, Any]] = {}
     warnings: list[dict[str, str]] = []
     for position, physical_name in enumerate(physical):
@@ -232,6 +214,7 @@ def _reconcile_output_columns(
             "position": position,
             "sql_alias": sql_alias or physical_name,
             "source_fields": source_fields,
+            "sql_expression": binding.get("sql_expression"),
         }
         if sql_alias and sql_alias != physical_name:
             warnings.append(

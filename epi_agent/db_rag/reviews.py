@@ -5,7 +5,7 @@ import math
 from typing import Any
 
 from langgraph.types import interrupt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from db_rag.review_contracts import (
     _build_grouped_review,
@@ -19,6 +19,7 @@ from epi_agent.artifacts import (
     dataset_plan_from_artifact,
 )
 from epi_agent.db_rag.quality import DatasetQualityReport
+from epi_agent.db_rag.quality_handoff import resolve_quality_report
 from epi_agent.protocol import (
     ArtifactRef,
     ToolContext,
@@ -38,8 +39,14 @@ class RequestDatasetPlanReviewArguments(BaseModel):
 class RequestDatasetReviewArguments(BaseModel):
     dataset_id: str
     dataset_version: int = Field(ge=1)
-    quality_report_id: str
-    quality_report_version: int = Field(ge=1)
+    quality_report_id: str | None = None
+    quality_report_version: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def report_reference_pair(self) -> "RequestDatasetReviewArguments":
+        if (self.quality_report_id is None) != (self.quality_report_version is None):
+            raise ValueError("Provide both quality report ID and version, or omit both.")
+        return self
 
 
 def _field_dict(value: Any) -> dict[str, Any]:
@@ -980,7 +987,9 @@ class RequestDatasetReviewTool:
         description=(
             "Request human review of an exact pending dataset and its matching "
             "deterministic quality report, with source profiles labeled as "
-            "relationship risk rather than observed expansion. Call this tool alone."
+            "relationship risk rather than observed expansion. Omit quality_report_id "
+            "and quality_report_version to let the server resolve the unique matching "
+            "report for this exact dataset and approved plan/SQL versions. Call this tool alone."
         ),
         args_model=RequestDatasetReviewArguments,
         read_only=False,
@@ -1030,17 +1039,12 @@ class RequestDatasetReviewTool:
                 recoverable=True,
             )
 
-        quality_ref = ArtifactRef(
-            id=arguments["quality_report_id"],
-            kind="dataset_quality_report",
-            version=int(arguments["quality_report_version"]),
+        quality = resolve_quality_report(
+            context, dataset,
+            report_id=arguments.get("quality_report_id"),
+            report_version=arguments.get("quality_report_version"),
         )
-        quality = _require_artifact(
-            context,
-            artifact_id=quality_ref.id,
-            version=quality_ref.version,
-            kind=quality_ref.kind,
-        )
+        quality_ref = ArtifactRef(id=quality.id, kind=quality.kind, version=quality.version)
         try:
             quality_content = DatasetQualityReport.model_validate(
                 quality.content

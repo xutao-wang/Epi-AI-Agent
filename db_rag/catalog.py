@@ -71,6 +71,21 @@ class SchemaCatalog:
             if isinstance(entry, dict)
         )
 
+    def field_references(self) -> list[dict[str, str]]:
+        """Return the runtime schema needed to resolve qualified SQL lineage."""
+        return [
+            {
+                "source": _as_text(entry.get("source") or entry.get("source_id")) or self._default_source_id,
+                "table": _as_text(entry.get("table")),
+                "column": _as_text(entry.get("column")),
+            }
+            for entry in self._catalog.get("columns", [])
+            if isinstance(entry, dict)
+            and _as_text(entry.get("table"))
+            and _as_text(entry.get("column"))
+            and entry.get("runtime_available", True) is not False
+        ]
+
     def field_metadata(
         self,
         source: str,
