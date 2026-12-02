@@ -463,3 +463,9 @@ export interface ApiThreadState {
   diagnostics: Record<string, unknown>;
   embedding_startup_status: EmbeddingStartupStatus;
 }
+
+export interface ResumeInterruptAccepted {
+  thread_id: string;
+  interrupt_id: string;
+  run_state: "running";
+}

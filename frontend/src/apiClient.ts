@@ -6,6 +6,7 @@ import type {
   DatasetProvenance,
   DatasetSchemaResponse,
   ResumeInterruptPayload,
+  ResumeInterruptAccepted,
   RuntimeInfo,
   RuntimeOptions,
   RuntimeSettings,
@@ -276,7 +277,7 @@ export async function resumeInterrupt(
   threadId: string,
   interruptId: string,
   payload: ResumeInterruptPayload,
-): Promise<ApiThreadState> {
+): Promise<ResumeInterruptAccepted> {
   const response = await fetchImpl(
     apiUrl(
       apiBase,
@@ -284,7 +285,7 @@ export async function resumeInterrupt(
     ),
     jsonPostInit(payload),
   );
-  return parseJsonResponse<ApiThreadState>(response);
+  return parseJsonResponse<ResumeInterruptAccepted>(response);
 }
 
 export async function getDatasetPreview(

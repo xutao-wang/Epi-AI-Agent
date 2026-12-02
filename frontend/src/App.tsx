@@ -162,6 +162,7 @@ export default function App({
   const pollGenerationRef = useRef(0);
   const selectionGenerationRef = useRef(0);
   const selectedThreadIdRef = useRef<string | null>(null);
+  const acceptedInterruptRef = useRef<{ threadId: string; interruptId: string } | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
   const fetchAttachmentBlob = useCallback(
     (attachmentId: string) => {
@@ -317,6 +318,18 @@ export default function App({
   }, [state]);
 
   function applyThreadState(nextState: ApiThreadState) {
+    const accepted = acceptedInterruptRef.current;
+    if (accepted?.threadId === nextState.thread_id) {
+      if (
+        nextState.run.state === "running" &&
+        nextState.active_interrupt?.id === accepted.interruptId
+      ) {
+        // The background run may not have checkpointed consumption yet.
+        nextState = { ...nextState, active_interrupt: null };
+      } else {
+        acceptedInterruptRef.current = null;
+      }
+    }
     if (nextState.runtime_settings) {
       setSelectedRuntimeSettings(nextState.runtime_settings);
     } else if (nextState.model_name) {
@@ -393,6 +406,7 @@ export default function App({
     selectionGenerationRef.current = generation;
     pollGenerationRef.current += 1;
     selectedThreadIdRef.current = nextThreadId;
+    acceptedInterruptRef.current = null;
     setThreadId(nextThreadId);
     setState(null);
     setReplacementModelName("");
@@ -875,16 +889,44 @@ export default function App({
     }
     setIsResuming(true);
     try {
-      const nextState = await apiClient.resumeInterrupt(
+      const accepted = await apiClient.resumeInterrupt(
         ownerThreadId,
         ownerInterruptId,
         payload,
       );
-      if (applyOwnedThreadState(ownerThreadId, generation, nextState)) {
-        setError(null);
-        if (loadConversationHistory) {
-          void refreshSavedConversations();
+      if (
+        selectionGenerationRef.current !== generation ||
+        selectedThreadIdRef.current !== ownerThreadId
+      ) {
+        return;
+      }
+      if (
+        accepted.thread_id !== ownerThreadId ||
+        accepted.interrupt_id !== ownerInterruptId ||
+        accepted.run_state !== "running"
+      ) {
+        throw new Error("The review response did not match the selected conversation. Refresh to check its status.");
+      }
+      acceptedInterruptRef.current = { threadId: ownerThreadId, interruptId: ownerInterruptId };
+      setState((current) => {
+        if (
+          !current || current.thread_id !== ownerThreadId ||
+          current.active_interrupt?.id !== ownerInterruptId
+        ) {
+          return current;
         }
+        return {
+          ...current,
+          active_interrupt: null,
+          run: {
+            ...current.run, state: "running", error: null,
+            error_code: null, user_message: null,
+          },
+        };
+      });
+      setError(null);
+      if (loadConversationHistory) {
+        void refreshSavedConversations();
       }
     } catch (resumeError) {
       if (
@@ -946,6 +988,7 @@ export default function App({
     selectionGenerationRef.current += 1;
     pollGenerationRef.current += 1;
     selectedThreadIdRef.current = null;
+    acceptedInterruptRef.current = null;
     setThreadId(null);
     setState(null);
     setReplacementModelName("");

@@ -43,6 +43,7 @@ from api.schemas import (
     ResetThreadResponse,
     RenameConversationRequest,
     ResumeInterruptRequest,
+    ResumeInterruptAccepted,
     RuntimeInfo,
     RuntimeOptions,
     SubmitMessageRequest,
@@ -612,13 +613,13 @@ def create_app(
                 },
             ) from exc
 
-    @api.post("/api/threads/{thread_id}/interrupts/{interrupt_id}/resume")
+    @api.post("/api/threads/{thread_id}/interrupts/{interrupt_id}/resume", status_code=202)
     def resume_interrupt(
         thread_id: str,
         interrupt_id: str,
         request: ResumeInterruptRequest,
         identity: RequestIdentity = Depends(local_request_identity),
-    ) -> ApiThreadState:
+    ) -> ResumeInterruptAccepted:
         provider_key = provider_key_for_work(identity, thread_id)
         try:
             runtime.resume_interrupt(
@@ -636,7 +637,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except StaleInterruptError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return runtime.state(identity, thread_id)
+        return ResumeInterruptAccepted(thread_id=thread_id, interrupt_id=interrupt_id)
 
     @api.post("/api/threads/{thread_id}/reset")
     def reset_thread(

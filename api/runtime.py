@@ -327,8 +327,26 @@ def _should_recover_snapshot(
     status: dict[str, Any],
 ) -> bool:
     values = _projection_values(snapshot)
+    # START bootstrap creates pending nodes before the first user payload is
+    # accepted. Polling that pristine checkpoint must not reserve a blank run.
+    has_user_turn = (
+        any(
+            isinstance(message, HumanMessage)
+            or (
+                isinstance(message, dict)
+                and (message.get("type") == "human" or message.get("role") == "user")
+            )
+            for message in list(values.get("messages") or [])
+        )
+        or bool(str(dict(values.get("meta") or {}).get(MetaKeys.LAST_USER_MESSAGE_HASH) or "").strip())
+        or any(
+            isinstance(event, dict) and event.get("type") == "user"
+            for event in list(dict(values.get("artifacts") or {}).get("conversation_events") or [])
+        )
+    )
     return (
-        status.get("state") == "idle"
+        has_user_turn
+        and status.get("state") == "idle"
         and bool(list(getattr(snapshot, "next", None) or []))
         and not _has_blocking_interrupt(snapshot)
         and not values.get("terminal_error")
@@ -2766,7 +2784,6 @@ class ReportAgentApiRuntime:
             model_label=model_label,
             model_available=thread.model_available,
             activity_runs=self._activity_runs(thread_id),
-            tool_executions=self._activity_call("list_tool_executions", thread_id),
             embedding_startup_status=self.embedding_startup_status,
             model_provider=(
                 stored_profile.provider if stored_profile is not None else None

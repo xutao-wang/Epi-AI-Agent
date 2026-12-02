@@ -525,6 +525,14 @@ class SubmitMessageRequest(BaseModel):
         return self
 
 
+class ResumeInterruptAccepted(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str = Field(min_length=1)
+    interrupt_id: str = Field(min_length=1)
+    run_state: Literal["running"] = "running"
+
+
 class ResumeInterruptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
