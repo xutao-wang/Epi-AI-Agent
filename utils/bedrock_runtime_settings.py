@@ -1,18 +1,18 @@
-"""Apply saved runtime allowances without replacing AWS identity or capabilities.
+"""Apply shared Bedrock defaults to the curated catalog and enforce AWS limits.
 
-Precedence: explicit Bedrock profiles keep their runtime settings; otherwise a
-unique same-provider-family OpenRouter profile supplies them, with native Terra
-as fallback (and always for AWS Terra). Verified AWS maxima win in every case.
-Gemma's separate, exact Mantle counterpart mapping is intentionally untouched.
+Operator-provided Bedrock overrides keep their explicit settings. Direct
+providers and OpenRouter profiles do not supply the Bedrock parameters.
 """
 from collections.abc import Mapping
 from dataclasses import replace
 
+from utils.bedrock import KIMI_PRO, OPUS_55
 from utils.model_runtime_profiles import ModelRuntimeProfile
 
 ALIGNED_BASES = frozenset({
-    "deepseek.v3.2", "minimax.minimax-m2.5", "qwen.qwen3-coder-next", "openai.gpt-5.6-terra",
-    "anthropic.claude-sonnet-5-5",
+    KIMI_PRO, OPUS_55, "anthropic.claude-sonnet-5-5",
+    "deepseek.v3.2", "minimax.minimax-m2.5", "qwen.qwen3-coder-next",
+    "openai.gpt-6.1-terra", "openai.gpt-6.1-sol",
 })
 RUNTIME_FIELDS = (
     "initial_output_tokens", "automatic_output_token_ceiling", "user_output_token_increment",
@@ -21,30 +21,21 @@ RUNTIME_FIELDS = (
 )
 
 
-def runtime_source(profile: ModelRuntimeProfile, registry: Mapping[str, ModelRuntimeProfile]) -> ModelRuntimeProfile:
-    """Select one saved family source, never an arbitrary first match."""
-    from utils.bedrock import _canonical_base_identity
-
-    base = _canonical_base_identity(profile.bedrock_base_model_id or profile.served_model_id)
-    if base == "anthropic.claude-sonnet-5-5":
-        return registry["gpt-5.6-terra"]
-    family = base.partition(".")[0]
-    sources = [p for p in registry.values() if p.provider == "openrouter"
-               and p.served_model_id.partition("/")[0].lower() == family]
-    if family != "openai" and len(sources) == 1:
-        return sources[0]
-    return registry["gpt-5.6-terra"]
+def standard_bedrock_profile(profile: ModelRuntimeProfile) -> ModelRuntimeProfile:
+    """Shared defaults for Bedrock Converse and Chat Completions."""
+    return replace(
+        profile, reasoning=None, supports_sampling_controls=False,
+        initial_output_tokens=16_384, automatic_output_token_ceiling=32_768,
+        user_output_token_increment=16_384, absolute_output_token_ceiling=49_152,
+        request_timeout_seconds=180, workflow_timeout_seconds=420,
+        routing_context_char_ceiling=262_144, output_approval_required=True,
+    )
 
 
 def align_bedrock_runtime_settings(
     profiles: Mapping[str, ModelRuntimeProfile], *, explicit_ids: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, ModelRuntimeProfile]:
-    """Align selected native families and bound explicit known AWS overrides.
-
-The registry includes saved OpenRouter profiles and native GPT Terra. Runtime
-ordering is initial <= automatic <= absolute; increments also fit absolute.
-Only explicit profiles are clamped outside the selected aligned native models.
-"""
+    """Clamp the shared or operator-configured budgets to the AWS model limits."""
     from utils.bedrock import _canonical_base_identity, _capabilities
 
     result = dict(profiles)
@@ -56,8 +47,7 @@ Only explicit profiles are clamped outside the selected aligned native models.
         if cap is None or (base not in ALIGNED_BASES and model_id not in explicit_ids):
             continue
         if model_id not in explicit_ids:
-            source = runtime_source(profile, profiles)
-            profile = replace(profile, **{name: getattr(source, name) for name in RUNTIME_FIELDS})
+            profile = standard_bedrock_profile(profile)
         absolute = min(profile.absolute_output_token_ceiling, cap.output)
         initial = min(profile.initial_output_tokens, absolute)
         automatic = max(initial, min(profile.automatic_output_token_ceiling, absolute))

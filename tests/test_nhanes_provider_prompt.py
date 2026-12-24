@@ -1,6 +1,39 @@
 from epi_agent.agent import build_general_system_prompt
 
 
+def test_shared_prompt_reconciles_actual_filters_before_draft_save_and_review():
+    for include_nhanes in (False, True):
+        prompt = build_general_system_prompt(include_db_rag=True, include_nhanes=include_nhanes)
+        shared = " ".join(prompt.split("SQL-backed studies only:")[0].split())
+        for instruction in (
+            "Before saving a draft and before requesting plan review",
+            "compare its actual filters, joins and reductions",
+            "latest explicit user requirements and documented source meanings",
+            "Population eligibility, outcome classification and exported columns are different decisions",
+            "a retained noncase is not an excluded participant",
+            "omitting an output column does not remove its eligibility criterion",
+            "Correct contradictions in the draft before review",
+        ):
+            assert instruction in shared
+
+
+def test_shared_prompt_explains_later_mismatch_without_changing_approved_plan():
+    for include_nhanes in (False, True):
+        prompt = build_general_system_prompt(include_db_rag=True, include_nhanes=include_nhanes)
+        shared = " ".join(prompt.split("SQL-backed studies only:")[0].split())
+        for instruction in (
+            "If a mismatch is discovered after approval",
+            "preserve the approved plan and dataset",
+            "A rejected revision does not imply that existing data were deleted or all analysis is blocked",
+            "identify the requested condition and the conflicting approved preparation",
+            "explain its effect on the requested answer",
+            "state what data or results remain available",
+            "explain the existing human-authorized next step",
+            "Never silently substitute a different population",
+        ):
+            assert instruction in shared
+
+
 def test_mixed_provider_prompt_limits_sql_execution_and_recovery_to_sql_backed_studies():
     prompt = build_general_system_prompt(include_db_rag=True, include_nhanes=True)
     shared, sql_separator, provider_rules = prompt.partition(

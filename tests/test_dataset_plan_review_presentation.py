@@ -109,6 +109,24 @@ def review(plan, context):
     return _plan_review_view(plan, context=context, plan_id="draft", version=1)
 
 
+def test_review_ids_never_shadow_existing_ids_or_change_the_pooled_plan(pooled_plan):
+    plan, context = pooled_plan
+    extras = plan.concepts[1].fields
+    plan.concepts = [plan.concepts[0]] + [
+        plan.concepts[1].model_copy(update={"label": field.column, "concept_id": name, "fields": [field]})
+        for name, field in zip(["covariate", "covariate", "covariate", "review-2"], extras, strict=True)
+    ]
+    before = plan.model_dump(mode="json")
+    groups = review(plan, context)["concept_groups"]
+    assert [groups[0]["concept_id"], groups[-1]["concept_id"]] == ["design", "review-2"]
+    assert len(groups) == len({g["concept_id"] for g in groups}) == 5
+    for group, concept in zip(groups, plan.concepts, strict=True):
+        assert group["concept_label"] == concept.label
+        assert [c["column"] for c in group["columns"]] == [f.column for f in concept.fields]
+    assert review(plan, context)["concept_groups"] == groups
+    assert plan.model_dump(mode="json") == before
+
+
 def test_short_goal_preserves_complete_technical_details_and_plan(pooled_plan):
     plan, context = pooled_plan
     original_plan = plan.model_dump(mode="json")

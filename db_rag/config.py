@@ -97,4 +97,4 @@ def resolve_db_rag_reranker_model() -> str | None:
 def resolve_db_rag_dataset_naming_model() -> str | None:
     load_app_environment(PROJECT_ROOT)
     model = str(os.getenv("DB_RAG_DATASET_NAMING_MODEL", "") or "").strip()
-    return model or "gpt-5.6-luna"
+    return model or "gpt-6.1-terra"

@@ -27,6 +27,7 @@ from api.feedback import FeedbackEmailResolver, FeedbackStore, install_feedback_
 from api.auth import RequestIdentity, TokenVerifier, local_request_identity, request_identity_dependency
 from api.runtime import (
     CancellationRestoreError,
+    InvalidModelReplacementError,
     ModelReplacementRequiredError,
     ReportAgentApiRuntime,
     StaleInterruptError,
@@ -717,16 +718,35 @@ def create_app(
         identity: RequestIdentity = Depends(require_identity),
     ) -> ResumeInterruptAccepted:
         provider_key = provider_key_for_work(identity, thread_id)
+        decision = request.model_dump(exclude_defaults=True, exclude={"model_name"})
+        replacement = {"model_name": request.model_name} if request.model_name is not None else {}
         try:
             runtime.resume_interrupt(
                 identity,
                 thread_id,
                 interrupt_id,
-                request.model_dump(exclude_defaults=True),
+                decision,
                 provider_api_key=provider_key,
+                **replacement,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Conversation not found") from exc
+        except ModelReplacementRequiredError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "MODEL_REPLACEMENT_REQUIRED",
+                    "message": (
+                        f"{exc} If the review keeps asking for a model, "
+                        "copy any unsaved edits and reload this tab once."
+                    ),
+                },
+            ) from exc
+        except InvalidModelReplacementError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "MODEL_REPLACEMENT_INVALID", "message": str(exc)},
+            ) from exc
         except ThreadAlreadyRunningError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except InvalidInterruptDecisionError as exc:

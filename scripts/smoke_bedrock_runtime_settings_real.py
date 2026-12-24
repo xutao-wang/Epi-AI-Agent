@@ -25,24 +25,20 @@ RUNTIME_FIELDS = (
 )
 AWS_LIMITS = {
     "deepseek.v3.2": (8192, 163840), "minimax.minimax-m2.5": (8192, 196608),
-    "qwen.qwen3-coder-next": (16384, 262144), "openai.gpt-5.6-terra": (128000, 1050000),
+    "qwen.qwen3-coder-next": (16384, 262144), "openai.gpt-6.1-terra": (128000, 1050000),
+    "openai.gpt-6.1-sol": (131072, 1000000),
+    "anthropic.claude-sonnet-5-5": (128000, 1000000),
+    "anthropic.claude-opus-5-5": (128000, 1000000),
 }
 
 
-def expected_runtime_settings(profile, registry, configured):
-    """Independent source/clamp oracle; no production alignment helper calls."""
+def expected_runtime_settings(profile):
+    """Check the comparison policy independently of local registry overrides."""
     base = profile.bedrock_base_model_id or profile.served_model_id
-    if profile.model_id in configured and configured[profile.model_id].provider == "bedrock":
-        source = configured[profile.model_id]
-    elif base == "google.gemma-4-31b":
-        sources = [p for p in registry.values() if p.provider == "openrouter" and p.served_model_id == "google/gemma-4-31b-it"]
-        assert len(sources) == 1, "Expected one exact Gemma source"
-        source = sources[0]
-    else:
-        family = base.partition(".")[0]
-        sources = [p for p in registry.values() if p.provider == "openrouter" and p.served_model_id.partition("/")[0].lower() == family]
-        source = sources[0] if family != "openai" and len(sources) == 1 else registry["gpt-5.6-terra"]
-    expected = {name: getattr(source, name) for name in RUNTIME_FIELDS}
+    expected = dict(initial_output_tokens=16384, automatic_output_token_ceiling=32768,
+                    user_output_token_increment=16384, absolute_output_token_ceiling=49152,
+                    request_timeout_seconds=180, workflow_timeout_seconds=420,
+                    routing_context_char_ceiling=262144, output_approval_required=True)
     if base in AWS_LIMITS:
         output, context = AWS_LIMITS[base]
         absolute = min(expected["absolute_output_token_ceiling"], output)
@@ -77,19 +73,23 @@ def assert_factory_evidence(directory, models):
         assert sent.get("verified") is True and sent["model_id"] == model
 
 
+def uses_chat_completions(profile):
+    return profile.served_model_id == "us.moonshotai.kimi-k3.1"
+
+
 def verify_factory_model(profile, model):
     """Inspect only safe attributes on the real returned transport model."""
+    assert profile.reasoning is None and not profile.supports_sampling_controls
     assert model.max_tokens == profile.initial_output_tokens, "Actual factory max_tokens differs"
-    if profile.served_model_id == "google.gemma-4-31b":
+    if uses_chat_completions(profile):
         timeout = model.request_timeout
         target = model.model_name
-        assert model.reasoning_effort == "medium", "Gemma must retain Medium reasoning"
+        assert model.reasoning_effort is None
     else:
         timeout = model.config.read_timeout
         target = model.model_id
-        assert not model.additional_model_request_fields, "Native models must not inherit reasoning overrides"
-        if profile.bedrock_base_model_id == "openai.gpt-5.6-terra":
-            assert model.service_tier is None, "Terra Standard must not set service_tier"
+        assert not {"reasoning", "output_config"} & (model.additional_model_request_fields or {}).keys()
+        assert model.service_tier is None, "Unexpected service tier override"
     assert timeout == profile.request_timeout_seconds, "Actual factory request timeout differs"
     assert target == profile.served_model_id, "Actual factory target differs"
     return {"max_tokens": model.max_tokens, "request_timeout_seconds": timeout, "served_model_id": target}
@@ -97,8 +97,15 @@ def verify_factory_model(profile, model):
 
 def assert_sent_request(profile, payload, target):
     """Validate the serialized request, retaining neither prompts nor keys."""
-    mantle = profile.served_model_id == "google.gemma-4-31b"
-    tokens = payload.get("max_completion_tokens", payload.get("max_tokens")) if mantle else payload.get("inferenceConfig", {}).get("maxTokens")
+    if uses_chat_completions(profile):
+        assert not {"temperature", "top_p", "reasoning_effort", "reasoning"} & payload.keys()
+        tokens = payload.get("max_completion_tokens", payload.get("max_tokens"))
+    else:
+        config = payload.get("inferenceConfig", {})
+        assert not {"temperature", "topP"} & config.keys()
+        fields = payload.get("additionalModelRequestFields", {})
+        assert not {"reasoning", "reasoning_effort", "output_config"} & fields.keys()
+        tokens = config.get("maxTokens")
     assert tokens == profile.initial_output_tokens, "Actual request max tokens differ"
     assert target == profile.served_model_id, "Actual request target differs"
     return {"model_id": profile.model_id, "served_model_id": target, "max_tokens": tokens, "verified": True}
@@ -109,7 +116,7 @@ def observe_requests(profile, model, evidence):
     def record(payload, target):
         evidence.json(f"request-{profile.model_id.removeprefix('bedrock:')}.json", assert_sent_request(profile, payload, target))
 
-    if profile.served_model_id == "google.gemma-4-31b":
+    if uses_chat_completions(profile):
         def sync_observer(request):
             payload = json.loads(request.content)
             record(payload, payload.get("model"))
@@ -132,16 +139,24 @@ def build_application():
     from api import app as production
     from utils.env_loader import load_app_environment
     from utils.model_availability import model_availability_from_configured_credentials
-    from utils.model_runtime_profiles import load_custom_model_profiles
 
     load_app_environment(REPO_ROOT)
     directory = Path(os.environ["REPORT_AGENT_RUNTIME_ROOT"]).parent
     evidence = runner.Evidence(directory, os.environ)
     catalog = model_availability_from_configured_credentials(os.environ)
     registry = catalog.registered_profiles
-    configured = load_custom_model_profiles(environ=os.environ)
-    expected = {mid: expected_runtime_settings(registry[mid], registry, configured) for mid in curated.SELECTED_APP_IDS}
+    requested = json.loads((directory / "invocation.json").read_text())["models"]
+    expected = {mid: expected_runtime_settings(registry[mid]) for mid in requested}
+    if "bedrock:openai.gpt-6.1-terra" in requested:
+        assert not any("openai.gpt-5.6-" in mid for mid in catalog.available_model_ids)
+        assert catalog.title_model_id == "bedrock:openai.gpt-6.1-terra"
+        for mid in requested:
+            if mid.startswith("bedrock:openai.gpt-6.1-"):
+                assert registry[mid].context_window_tokens == AWS_LIMITS[mid.removeprefix("bedrock:")][1]
     evidence.json("expected-runtime-settings.json", expected)
+    for mid in requested:
+        profile = registry[mid]
+        assert profile.reasoning is None and not profile.supports_sampling_controls, mid
     real_factory = production.build_chat_llm
 
     def observed_factory(**kwargs):

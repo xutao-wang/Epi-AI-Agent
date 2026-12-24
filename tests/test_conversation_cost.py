@@ -164,10 +164,10 @@ def test_runtime_projects_owner_authorized_cost_and_historical_gap(tmp_path):
     from api.conversation_history import ConversationHistoryStore
     from api.runtime import ReportAgentApiRuntime
     history = ConversationHistoryStore(tmp_path / 'history.sqlite')
-    history.create('owner', 'old-thread', model_name='gpt-5.6-terra')
+    history.create('owner', 'old-thread', model_name='gpt-6.1-terra')
     store = ConversationCostStore(tmp_path / 'cost.sqlite')
-    runtime = ReportAgentApiRuntime(lambda *args: None, {'model_name': 'gpt-5.6-terra'},
-        ['gpt-5.6-terra'], history_store=history, conversation_cost_store=store)
+    runtime = ReportAgentApiRuntime(lambda *args: None, {'model_name': 'gpt-6.1-terra'},
+        ['gpt-6.1-terra'], history_store=history, conversation_cost_store=store)
     owner = RequestIdentity(user=AuthenticatedUser(owner_user_id='owner'), session_id='session')
     other = RequestIdentity(user=AuthenticatedUser(owner_user_id='other'), session_id='other')
     new = runtime.create_thread(owner)
@@ -198,7 +198,7 @@ def test_native_factory_meters_model_and_title_with_thread_id(tmp_path, monkeypa
     title = runtime.title_generator_factory(runtime.runtime_info(), '', owner_user_id=owner, thread_id='thread')
     title.generate('Question')
     summary = runtime.conversation_cost_store.summary(owner, 'thread')
-    assert summary['model_cost_usd'] == 0.00704
+    assert summary['model_cost_usd'] == 0.0033
     assert summary['tracked_calls'] == 2 and not summary['is_partial']
 
 
@@ -231,15 +231,15 @@ def test_conversation_prices_use_terra_standard_and_long_context_tiers():
     from dataclasses import replace
     from tests.native_application_fixtures import mixed_catalog
     from utils.conversation_cost import conversation_price_for, estimate_model_cost
-    profile = mixed_catalog().registered_profiles['bedrock:openai.gpt-5.6-terra']
+    profile = mixed_catalog().registered_profiles['bedrock:openai.gpt-6.1-terra']
     price = conversation_price_for(profile)
-    assert estimate_model_cost(price, {'input_tokens': 272000, 'output_tokens': 1000}) == Decimal('0.6116')
-    assert estimate_model_cost(price, {'input_tokens': 272001, 'output_tokens': 1000}) == Decimal('1.2166044')
+    assert estimate_model_cost(price, {'input_tokens': 272000, 'output_tokens': 1000}) == Decimal('0.3047')
+    assert estimate_model_cost(price, {'input_tokens': 272001, 'output_tokens': 1000}) == Decimal('0.6066522')
     assert estimate_model_cost(price, {'input_tokens': 1000, 'output_tokens': 100,
-        'input_token_details': {'cache_read': 900}}) == Decimal('0.001738')
+        'input_token_details': {'cache_read': 900}}) == Decimal('0.0007095')
     assert estimate_model_cost(price, {'input_tokens': 1000, 'output_tokens': 100,
-        'input_token_details': {'cache_creation': 900}}) == Decimal('0.004015')
-    assert conversation_price_for(replace(profile, remote_model_id='global.openai.gpt-5.6-terra')) is None
+        'input_token_details': {'cache_creation': 900}}) == Decimal('0.0018975')
+    assert conversation_price_for(replace(profile, remote_model_id='global.openai.gpt-6.1-terra')) is None
     assert conversation_price_for(replace(profile, bedrock_region='us-west-2')) is None
     assert conversation_price_for(replace(profile, provider='openai')) is None
 
@@ -249,8 +249,8 @@ def test_state_reads_cost_after_terminal_run_status_to_include_last_call(tmp_pat
     from api.auth import AuthenticatedUser, RequestIdentity
     from api.runtime import ReportAgentApiRuntime
     store = ConversationCostStore(tmp_path / 'cost.sqlite')
-    runtime = ReportAgentApiRuntime(lambda *args: None, {'model_name': 'gpt-5.6-terra'},
-        ['gpt-5.6-terra'], conversation_cost_store=store)
+    runtime = ReportAgentApiRuntime(lambda *args: None, {'model_name': 'gpt-6.1-terra'},
+        ['gpt-6.1-terra'], conversation_cost_store=store)
     identity = RequestIdentity(user=AuthenticatedUser(owner_user_id='owner'), session_id='session')
     thread_id = runtime.create_thread(identity)
     meter = store.tracker('owner', thread_id)
@@ -285,18 +285,18 @@ def test_model_retry_metadata_never_prices_only_the_last_attempt_as_complete(tmp
 
 @pytest.mark.parametrize('usage,expected', [
     ({'input_tokens': 8535, 'output_tokens': 67,
-      'input_token_details': {'cache_creation': 8533, 'cache_read': 0}}, '0.02435455'),
+      'input_token_details': {'cache_creation': 8533, 'cache_read': 0}}, '0.012103575'),
     ({'input_tokens': 9592, 'output_tokens': 57,
-      'input_token_details': {'cache_creation': 1057, 'cache_read': 8533}}, '0.00554081'),
+      'input_token_details': {'cache_creation': 1057, 'cache_read': 8533}}, '0.00223839'),
     ({'input_tokens': 272000, 'output_tokens': 1000,
-      'input_token_details': {'cache_creation': 270000, 'cache_read': 1999}}, '0.75614198'),
+      'input_token_details': {'cache_creation': 270000, 'cache_read': 1999}}, '0.376861045'),
     ({'input_tokens': 272001, 'output_tokens': 1000,
-      'input_token_details': {'cache_creation': 270000, 'cache_read': 2000}}, '1.5056844'),
+      'input_token_details': {'cache_creation': 270000, 'cache_read': 2000}}, '0.7509722'),
 ])
 def test_terra_implicit_30_minute_cache_writes_are_priced(usage, expected):
     from tests.native_application_fixtures import mixed_catalog
     from utils.conversation_cost import conversation_price_for, estimate_model_cost
-    profile = mixed_catalog().registered_profiles['bedrock:openai.gpt-5.6-terra']
+    profile = mixed_catalog().registered_profiles['bedrock:openai.gpt-6.1-terra']
     assert estimate_model_cost(conversation_price_for(profile), usage) == Decimal(expected)
 
 
@@ -304,7 +304,7 @@ def test_cache_counts_exceeding_total_and_unreviewed_cache_write_prices_are_unpr
     from dataclasses import replace
     from tests.native_application_fixtures import mixed_catalog
     from utils.conversation_cost import conversation_price_for, estimate_model_cost
-    profile = mixed_catalog().registered_profiles['bedrock:openai.gpt-5.6-terra']
+    profile = mixed_catalog().registered_profiles['bedrock:openai.gpt-6.1-terra']
     invalid = {'input_tokens': 100, 'output_tokens': 1,
                'input_token_details': {'cache_creation': 60, 'cache_read': 50}}
     assert estimate_model_cost(conversation_price_for(profile), invalid) is None
@@ -355,16 +355,16 @@ def test_zero_output_with_generated_tools_is_unpriced(tmp_path, tool_field, tool
 
 
 @pytest.mark.parametrize('retry_header,partial', [(None, True), ('unknown', True), ('1', True), ('0', False)])
-def test_mantle_priced_model_requires_actual_sdk_retry_evidence(tmp_path, retry_header, partial):
+def test_kimi_priced_model_requires_actual_sdk_retry_evidence(tmp_path, retry_header, partial):
     from utils.conversation_cost import ConversationModelPrice
-    class MantleModel(Model):
+    class KimiModel(Model):
         def invoke(self, *args, **kwargs):
             answer = super().invoke(*args, **kwargs)
             answer.response_metadata = {'headers': ({'x-epi-sdk-retry-count': retry_header}
                                                     if retry_header is not None else {})}
             return answer
     store = ConversationCostStore(tmp_path / 'cost.sqlite')
-    MeteredModel(MantleModel(), store.tracker('owner', 'thread'), 'google.gemma-4-31b',
+    MeteredModel(KimiModel(), store.tracker('owner', 'thread'), 'us.moonshotai.kimi-k3.1',
         ConversationModelPrice('0.14', '0.40')).invoke(['question'])
     summary = store.summary('owner', 'thread')
     assert summary['is_partial'] is partial

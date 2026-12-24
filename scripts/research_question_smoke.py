@@ -15,7 +15,7 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-MODEL = "bedrock:openai.gpt-5.6-terra"
+MODEL = "bedrock:openai.gpt-6.1-terra"
 QUESTIONS = {
     "cholesterol": "Among adults aged 20 or older represented in the prescription-medication records, how does total cholesterol differ between those with a recorded generic drug name of atorvastatin and those without such a record, after adjusting for age and sex? Count each participant once regardless of their number of medication records. Report the adjusted difference in mg/dL and its 95% confidence interval, and explain why this comparison does not establish a causal medication effect.",
     "copd": "Among adults aged 40 or older, what is the age- and sex-adjusted association between current versus never cigarette smoking and reporting a professional diagnosis of COPD? Use the smoking definitions in Question 4 and exclude former smokers. Use the questionnaire item specifically asking about COPD, rather than substituting symptoms or another respiratory condition. Report the adjusted odds ratio from survey-weighted logistic regression and its 95% confidence interval.",

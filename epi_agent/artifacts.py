@@ -572,8 +572,9 @@ class StateArtifactStore:
                 )
             version = prior.version + 1
             artifact_provenance["supersedes"] = prior.id
-            if prior.provenance.get("nhanes_revision_feedback"):
-                artifact_provenance["nhanes_revision_feedback"] = deepcopy(prior.provenance["nhanes_revision_feedback"])
+            for key in ("nhanes_revision_feedback", "nhanes_revision_predecessor"):
+                if key in prior.provenance:
+                    artifact_provenance[key] = deepcopy(prior.provenance[key])
             self._replace_stored_artifact(prior.model_copy(update={"status": "superseded"}))
 
         stored = StoredArtifact(
@@ -1127,6 +1128,21 @@ class StateArtifactStore:
             if (old.provenance.get("study_id") != feedback.provenance.get("study_id")
                     or not _same_fields(old.provenance, feedback.content, NHANES_REVIEW_EXECUTION_FIELDS)):
                 raise ValueError("Revision feedback and predecessor have different extraction lineage.")
+            # A correction can replace an intermediate extraction before the
+            # investigator has reviewed it. Keep the original feedback intact.
+            if "nhanes_revision_predecessor" in plan.provenance:
+                link = plan.provenance["nhanes_revision_predecessor"]
+                if not isinstance(link, dict) or set(link) != {"id", "version"}:
+                    raise ValueError("Missing exact intermediate dataset reference.")
+                old = self.require_nhanes_reference(ArtifactRef(kind="subset", **link))
+                source = self.require_nhanes_reference(ArtifactRef(
+                    kind="dataset_plan", id=old.provenance["plan_id"], version=old.provenance["plan_version"]))
+                if (source.status != "approved" or source.version >= plan.version
+                        or not _same_fields(old.provenance, lineage, ("thread_id", "study_id"))
+                        or not _same_fields(source.provenance, lineage, ("thread_id", "study_id"))
+                        or not matches_artifact_identity(source.provenance.get("nhanes_revision_feedback"),
+                                                         feedback.id, feedback.version)):
+                    raise ValueError("Intermediate dataset belongs to a different revision.")
         return old
 
     def nhanes_pending_ancestors(self, lineage: dict[str, Any]) -> tuple[ArtifactRef, ...]:
@@ -1144,6 +1160,49 @@ class StateArtifactStore:
                 break
             lineage = old.provenance
         return tuple(ancestors)
+
+    def require_nhanes_review_closure(self, dataset: StoredArtifact, *, thread_id: str) -> None:
+        """Verify the approval that activated this subset or its exact replacement."""
+        seen = set()
+        receipt = None
+        while True:
+            history = dataset.provenance.get("status_transitions")
+            if (dataset.id in seen or not isinstance(history, list) or not history
+                    or not isinstance(history[-1], dict)):
+                raise ValueError("Missing or cyclic dataset approval history.")
+            seen.add(dataset.id)
+            edge = history[-1]
+            if receipt is None:
+                receipt = edge
+            if (edge.get("actor") != "dbrag-request_dataset_review" or edge.get("decision") != "approve"
+                    or edge.get("thread_id") != thread_id or edge.get("from_status") != "pending_review"
+                    or edge.get("to_status") != dataset.status
+                    or not _same_fields(edge, receipt, ("quality_report_id", "quality_report_version"))):
+                raise ValueError("Dataset transition does not match its approval.")
+            if dataset.status == "active":
+                if "replacement_dataset_id" in edge or "replacement_dataset_version" in edge:
+                    raise ValueError("Active dataset points to a replacement.")
+                break
+            if dataset.status != "superseded":
+                raise ValueError("Dataset review is not closed.")
+            child, execution = self.dataset_for_review(
+                edge["replacement_dataset_id"], edge["replacement_dataset_version"], kind="subset",
+            )
+            if execution != "extraction_code" or self._nhanes_predecessor(child.provenance) != dataset:
+                raise ValueError("Replacement does not descend from the reviewed dataset.")
+            dataset = child
+
+        report_id, version = receipt["quality_report_id"], receipt["quality_report_version"]
+        if not _valid_artifact_identity(report_id, version):
+            raise ValueError("Missing approval report identity.")
+        report = self.require_nhanes_reference(ArtifactRef(id=report_id, kind="dataset_quality_report", version=version))
+        if (report.status != "active" or report.provenance.get("thread_id", thread_id) != thread_id
+                or report.provenance.get("study_id") != dataset.provenance["study_id"]
+                or not matches_artifact_identity(report.provenance.get("dataset"), dataset.id, dataset.version)
+                or not _same_fields(report.content, {"dataset_id": dataset.id, "dataset_version": dataset.version},
+                                    ("dataset_id", "dataset_version"))
+                or not _same_fields(report.content, dataset.provenance, NHANES_REVIEW_EXECUTION_FIELDS)):
+            raise ValueError("Approval report does not match the activated dataset.")
 
     def activate_dataset(
         self,

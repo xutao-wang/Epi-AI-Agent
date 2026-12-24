@@ -117,3 +117,94 @@ def test_resolution_survives_reconstructing_the_authorized_store(runtime):
     result = graph.invoke({}, config)
     assert result["__interrupt__"][0].value["view"]["provenance"]["quality_report"]["id"] == report.id
     assert restored.artifact_store.require(dataset).status == "pending_review"
+
+
+@pytest.mark.parametrize("representation", ["sql_file", "generic_file", "native_id", "envelope_id"])
+@pytest.mark.parametrize("entry", ["review", "activate"])
+def test_root_binding_precedes_execution_dispatch(runtime, representation, entry):
+    from epi_agent.protocol import ArtifactRef
+
+    ctx, registry, sql, _ = inspected(runtime)
+    source = ctx.artifact_store.require(sql)
+    saved = ctx.artifact_store.snapshot()
+    requested = ArtifactRef(id="requested-python", kind="subset", version=1)
+    saved["datasets"][requested.id] = {**source.content, "id": requested.id, "provenance": {
+        "source": "nhanes_mcp", "extraction_code_id": "py", "extraction_code_version": 1}}
+    if representation == "native_id":
+        saved["datasets"][requested.id] = source.content
+    else:
+        other = source.model_dump()
+        if representation == "generic_file":
+            other["provenance"] = other["content"]["provenance"] = {"language": "python"}
+        if representation == "envelope_id":
+            other["id"] = other["content"]["id"] = requested.id
+        saved["files"][requested.id] = {"artifact_id": sql.id, "kind": "subset", "status": source.status, "content": other}
+    ctx = replace(ctx, artifact_store=StateArtifactStore(saved))
+    if entry == "activate":
+        with pytest.raises((ValueError, KeyError)):
+            ctx.artifact_store.activate_dataset(requested)
+    else:
+        graph, config = review_graph(ctx, registry, {"dataset_id": requested.id, "dataset_version": requested.version})
+        with pytest.raises(ToolExecutionError) as exc:
+            graph.invoke({}, config)
+        assert exc.value.code == "DATASET_LINEAGE_INVALID"
+    assert ctx.artifact_store.snapshot() == saved
+
+
+@pytest.mark.parametrize("sql_ref", [{"sql_id": "sql"}, {"sql_version": 1}, {"sql_id": None, "sql_version": None}])
+@pytest.mark.parametrize("entry", ["review", "activate"])
+def test_incomplete_root_nhanes_sql_fails_before_review_or_activation(runtime, sql_ref, entry):
+    ctx, registry, ref, _ = inspected(runtime)
+    saved = ctx.artifact_store.snapshot()
+    lineage = saved["datasets"][ref.id]["provenance"]
+    for key in ("sql_id", "sql_version"):
+        del lineage[key]
+    lineage.update(source="nhanes_mcp", **sql_ref)
+    ctx = replace(ctx, artifact_store=StateArtifactStore(saved))
+    if entry == "activate":
+        with pytest.raises(ValueError):
+            ctx.artifact_store.activate_dataset(ref)
+    else:
+        graph, config = review_graph(ctx, registry, {"dataset_id": ref.id, "dataset_version": ref.version})
+        with pytest.raises(ToolExecutionError) as exc:
+            graph.invoke({}, config)
+        assert exc.value.code == "DATASET_LINEAGE_INVALID"
+    assert ctx.artifact_store.snapshot() == saved
+
+
+def test_untyped_generic_dataset_keeps_native_identity_defaults():
+    from epi_agent.protocol import ArtifactRef
+    store = StateArtifactStore({"datasets": {"legacy": {"status": "pending_review", "provenance": {"language": "python"}}}})
+    ref = ArtifactRef(id="legacy", kind="dataset", version=1)
+    assert store.activate_dataset(ref) == ref
+    assert store.require(ref).status == "active"
+
+
+@pytest.mark.parametrize("kind", ["subset", "analysis_dataset", "dataset"])
+def test_historical_nhanes_sql_review_keeps_recorded_kind_and_legacy_defaults(runtime, kind):
+    ctx, registry, ref, _ = inspected(runtime)
+    saved = ctx.artifact_store.snapshot()
+    row = saved["datasets"][ref.id]
+    row["provenance"]["source"] = "nhanes_mcp"
+    row["kind"] = kind
+    del row["version"]
+    ctx = replace(ctx, artifact_store=StateArtifactStore(saved))
+    graph, config = review_graph(ctx, registry, {"dataset_id": ref.id, "dataset_version": 1})
+    shown = graph.invoke({}, config)["__interrupt__"][0].value
+    assert shown["artifact"]["id"] == ref.id and shown["artifact"]["kind"] == kind
+    graph.invoke(Command(resume={"action": "approve"}), config)
+    assert ctx.artifact_store.snapshot()["active_dataset_id"] == ref.id
+
+
+def test_file_only_historical_sql_dataset_remains_reviewable(runtime):
+    ctx, registry, ref, _ = inspected(runtime)
+    saved = ctx.artifact_store.snapshot()
+    sql = ctx.artifact_store.require(ref).model_dump()
+    sql["provenance"]["source"] = sql["content"]["provenance"]["source"] = "nhanes_mcp"
+    saved["files"][ref.id] = {"artifact_id": ref.id, "kind": ref.kind, "status": sql["status"], "content": sql}
+    del saved["datasets"][ref.id]
+    ctx = replace(ctx, artifact_store=StateArtifactStore(saved))
+    graph, config = review_graph(ctx, registry, {"dataset_id": ref.id, "dataset_version": ref.version})
+    assert graph.invoke({}, config)["__interrupt__"][0].value["artifact"]["id"] == ref.id
+    graph.invoke(Command(resume={"action": "approve"}), config)
+    assert ctx.artifact_store.require(ref).status == "active"

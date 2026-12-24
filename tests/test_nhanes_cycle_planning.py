@@ -172,6 +172,61 @@ def pooled_demographics_plan(tmp_path, monkeypatch, request):
     return ctx, registry, raw, exports, frames
 
 
+@pytest.mark.parametrize("kind,required,unexpected", [
+    ("column", "SEQN", "seqn"),
+    ("column", "RIDAGEYR", None),
+    ("column", None, "extra_age"),
+    ("table", "demographics", "DEMO_J"),
+])
+def test_pooled_mapping_error_distinguishes_missing_and_unexpected_keys(
+    pooled_demographics_plan, kind, required, unexpected,
+):
+    ctx, registry, plan, exports, _ = pooled_demographics_plan
+    tables = plan["cycle_mappings"][1]["tables"]
+    mapping = tables if kind == "table" else tables["demographics"]["columns"]
+    value = mapping.pop(required) if required else "RIDAGEYR"
+    if unexpected:
+        mapping[unexpected] = value
+    before = ctx.artifact_store.snapshot()
+    with pytest.raises(ToolExecutionError) as rejected:
+        registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=ctx)
+    error = rejected.value
+    assert error.code == "NHANES_PLAN_UNSUPPORTED" and error.recoverable
+    message = str(error)
+    assert "2017-2018" in message and "demographics" in message
+    for label, key in [("Missing", required), ("Unexpected", unexpected)]:
+        if key:
+            assert f"{label} {kind} keys: {[key]}" in message
+        else:
+            assert label not in message
+    assert ctx.artifact_store.snapshot() == before and not exports
+
+
+def test_pooled_plan_guides_reopening_single_study_codebooks(pooled_demographics_plan, tmp_path):
+    _, _, plan, exports, frames = pooled_demographics_plan
+    ctx = context(tmp_path / "fresh", "2015-2016,2017-2018")
+    registry = build_db_rag_tool_registry(studies=ctx.studies)
+    for cycle, table in frames:
+        registry.invoke("nhanes-codebooks", {"study_id": f"nhanes-{cycle}", "tables": [table]}, context=ctx)
+
+    for cycle, table in frames:
+        before = ctx.artifact_store.snapshot()
+        with pytest.raises(ToolExecutionError) as rejected:
+            registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=ctx)
+        error = rejected.value
+        assert error.code == "NHANES_PLAN_UNSUPPORTED" and error.recoverable
+        assert ctx.artifact_store.snapshot() == before and not exports
+        assert all(token in str(error) for token in (
+            "nhanes-codebooks", "study_id=nhanes-multi-cycle", f"cycle={cycle}", table, "SEQN",
+        ))
+        registry.invoke("nhanes-codebooks", {
+            "study_id": plan["study_id"], "cycle": cycle, "tables": [table],
+        }, context=ctx)
+
+    saved = registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=ctx)
+    assert ctx.artifact_store.require(saved.artifacts[0]).status == "draft" and not exports
+
+
 @pytest.mark.parametrize("placement", [
     "concept", "concept_and_mapping", "required", "logical", "physical", "filter", "output_alias",
 ])

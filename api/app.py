@@ -14,11 +14,13 @@ from api.conversation_history import (
     ConversationHistoryStore,
 )
 from api.deployment import (
+    DeploymentState,
     checkpoint_db_path,
     runtime_root,
     static_dir,
     study_root,
 )
+from api.review_rollout import check_saved_reviews
 from api.runtime import GraphBuildContext, ReportAgentApiRuntime, RuntimeSettings
 from api.schemas import RuntimeCapabilities, RuntimeCapability
 from api.server import create_app
@@ -33,6 +35,7 @@ from db_rag.retrieval_status import lexical_fallback_status
 from db_rag.session_studies import bind_session_studies
 from epi_agent.activity import NULL_ACTIVITY_SINK
 from epi_agent.studies import StudyRegistry
+from epi_agent.agent import build_general_epi_agent_registry
 from epi_agent.nhanes_mcp.provider import (
     bind_studies as bind_nhanes_studies, metadata_only_study_ids,
     source_for as nhanes_source_for,
@@ -44,6 +47,7 @@ from epi_agent.runtimes.python import LocalPythonRuntime
 from graph.builder import build_graph
 from llm_vllm import build_chat_llm, build_openai_llm, resolve_provider_api_key
 from study_package.registry import discover_studies
+from utils.attachment_readers import AttachmentReaderService
 from utils.env_loader import load_app_environment
 from utils.model_availability import (
     ModelAvailability,
@@ -89,27 +93,30 @@ def _provider_key(
     return resolve_provider_api_key(profile, api_key=configured)
 
 
+def _ready_study_ids(studies: StudyRegistry, embedding_route: EmbeddingRoute) -> set[str]:
+    return {
+        study.study_id for study in studies.values
+        if study.db_rag_paths is not None and resolve_db_rag_readiness(
+            paths=study.db_rag_paths,
+            expected_embedding_model=embedding_route.model if embedding_route.available else None,
+        ).available
+    }
+
+
 def _db_rag_readiness(
     studies: StudyRegistry,
     *,
     embedding_route: EmbeddingRoute,
+    ready_study_ids: set[str] | None = None,
 ) -> DbRagReadiness:
     if not studies.values:
         return DbRagReadiness(
             status="not_configured",
             message=_NO_STUDY_MESSAGE,
         )
-    readiness = [
-        resolve_db_rag_readiness(
-            paths=paths,
-            expected_embedding_model=(
-                embedding_route.model if embedding_route.available else None
-            ),
-        )
-        for study in studies.values
-        if (paths := getattr(study, "db_rag_paths", None)) is not None
-    ]
-    available_count = sum(item.available for item in readiness)
+    if ready_study_ids is None:
+        ready_study_ids = _ready_study_ids(studies, embedding_route)
+    available_count = len(ready_study_ids)
     if available_count:
         if not embedding_route.available:
             fallback_status = lexical_fallback_status(
@@ -248,9 +255,11 @@ def build_application(
         StudyRegistry(study for study in studies.values if study.study_id not in metadata_only_ids),
     )
     db_rag_embedding_model = embedding_route.model
+    ready_study_ids = _ready_study_ids(studies, embedding_route)
     db_rag_readiness = _db_rag_readiness(
         studies,
         embedding_route=embedding_route,
+        ready_study_ids=ready_study_ids,
     )
 
     if mcp_readiness:
@@ -368,10 +377,28 @@ def build_application(
         activity_store=activity_store,
     )
 
+    deployment_state = DeploymentState.from_environ(environ)
+    if deployment_state.maintenance_enabled():
+        ready_ids = ready_study_ids | set(mcp_readiness)
+        # Build the candidate's tool definitions without binding a model,
+        # opening a checkpoint writer or executing any saved call.
+        registry = build_general_epi_agent_registry(
+            service=AttachmentReaderService(report_runtime.attachment_store, runtime_root_path),
+            runtime_root=runtime_root_path,
+            studies=configured_studies,
+            include_db_rag=bool(ready_ids),
+            pubmed_enabled=pubmed_coordinator is not None,
+        )
+        check_saved_reviews(
+            db_path, catalog, studies=configured_studies, registry=registry,
+            ready_study_ids=ready_ids, runtime_root=runtime_root_path,
+        )
+
     application = create_app(
         runtime=report_runtime,
         feedback_store=FeedbackStore(runtime_root_path / "feedback.sqlite3"),
         provider_api_key="local-environment",
+        deployment_state=deployment_state,
         static_dir=selected_static_dir,
     )
     application.state.report_agent_runtime = report_runtime

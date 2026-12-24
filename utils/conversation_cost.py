@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage
 
-from utils.ai_budget import ModelPrice
+from utils.ai_budget import ModelPrice, reviewed_bedrock_route
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,13 +41,13 @@ def conversation_price_for(profile) -> ConversationModelPrice | None:
     """Select only reviewed regional/native or US geographic USD routes."""
     served = profile.served_model_id
     base = served.removeprefix("us.")
-    if profile.provider != "bedrock" or profile.bedrock_region != "us-east-1":
+    if not reviewed_bedrock_route(profile):
         return None
     try:
         prices = json.loads((Path(__file__).resolve().parents[1] /
                              "config/conversation_cost_prices.json").read_text())
         row = prices["models"].get(base)
-        if row is None or served not in {base, "us." + base}:
+        if row is None:
             return None
         return ConversationModelPrice(**row)
     except (OSError, ValueError, TypeError, KeyError):
@@ -285,8 +285,8 @@ class MeteredModel:
                 answer.content or answer.tool_calls or answer.invalid_tool_calls
             ):
                 return None
-            if self.model_id == "google.gemma-4-31b":
-                from utils.bedrock_mantle import SDK_RETRY_COUNT_HEADER
+            if self.model_id == "us.moonshotai.kimi-k3.1":
+                from utils.bedrock_chat_completions import SDK_RETRY_COUNT_HEADER
                 headers = answer.response_metadata.get("headers", {})
                 if not isinstance(headers, dict) or headers.get(SDK_RETRY_COUNT_HEADER) != "0":
                     return None

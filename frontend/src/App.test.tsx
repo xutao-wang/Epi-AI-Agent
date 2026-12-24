@@ -2479,6 +2479,7 @@ describe("App", () => {
       "http://api.test/api/threads/thread-1/interrupts/interrupt-1/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({ action: "cancel" }),
       },
@@ -3029,7 +3030,12 @@ describe("App", () => {
       )
       .mockReturnValueOnce(firstPoll.promise);
 
-    render(<App apiBase="http://api.test" fetchImpl={fetchMock} loadConversationHistory={false} />);
+    // The independent readiness probe can run while the state poll is pending.
+    const fetchImpl: typeof fetch = (input, init) =>
+      String(input).endsWith("/readiness")
+        ? Promise.resolve(jsonResponse({ status: "ready", release_id: "same" }))
+        : fetchMock(input, init);
+    render(<App apiBase="http://api.test" fetchImpl={fetchImpl} loadConversationHistory={false} />);
 
     await act(async () => {
       await Promise.resolve();
@@ -3180,6 +3186,7 @@ describe("App", () => {
       "http://api.test/api/threads/thread-1/interrupts/interrupt-1/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({
           action: "approve",
@@ -3262,6 +3269,7 @@ describe("App", () => {
       "http://api.test/api/threads/thread-1/interrupts/interrupt-clarification/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({
           action: "answer",
@@ -3346,6 +3354,7 @@ describe("App", () => {
       "http://api.test/api/threads/thread-1/interrupts/interrupt-clarification/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({ action: "cancel" }),
       },
@@ -3531,6 +3540,7 @@ describe("App", () => {
       "http://api.test/api/threads/thread-1/interrupts/interrupt-1/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({
           action: "revise",
@@ -4006,6 +4016,7 @@ describe("App", () => {
       "http://api.test/api/threads/thread-1/interrupts/interrupt-analysis/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({ action: "approve" }),
       },
@@ -4090,6 +4101,7 @@ describe("App", () => {
         "http://api.test/api/threads/thread-1/interrupts/interrupt-dataset/resume",
         {
           method: "POST",
+          signal: expect.any(AbortSignal),
           headers: expect.any(Headers),
           body: JSON.stringify({
             action: "revise",
@@ -4170,6 +4182,7 @@ describe("App", () => {
         "http://api.test/api/threads/thread-1/interrupts/interrupt-dataset-cancel/resume",
         {
           method: "POST",
+          signal: expect.any(AbortSignal),
           headers: expect.any(Headers),
           body: JSON.stringify({ action: "cancel" }),
         },
@@ -4576,5 +4589,183 @@ describe("conversation cost in the header", () => {
     await act(async () => vi.advanceTimersByTimeAsync(3000));
     expect(screen.getByTestId("conversation-cost")).toHaveTextContent("$0.0200");
     expect(stateReads).toBeGreaterThan(0);
+  });
+});
+
+describe("review continuity across deployments", () => {
+  async function openPlan() {
+    vi.useFakeTimers();
+    const server = {
+      release: "before", maintenance: false, current: reviewState(), options: runtimeOptions,
+      receipt: async () => jsonResponse({ thread_id: "thread-1", interrupt_id: "interrupt-1", run_state: "running" }, { status: 202 }),
+      read: async () => jsonResponse(server.current),
+    };
+    const decisions: unknown[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/runtime/options")) return runtimeOptionsResponse(server.options);
+      if (url.endsWith("/threads")) return createThreadResponse();
+      if (url.endsWith("/messages")) return jsonResponse(server.current);
+      if (url.endsWith("/state")) return server.read();
+      if (url.endsWith("/readiness")) return jsonResponse({
+        release_id: server.release, status: server.maintenance ? "maintenance" : "ready",
+      }, { status: server.maintenance ? 503 : 200 });
+      if (url.endsWith("/resume")) {
+        decisions.push(JSON.parse(String(init?.body)));
+        return server.receipt();
+      }
+      throw new Error(url);
+    });
+    render(<App apiBase="http://api.test" fetchImpl={fetchImpl} loadConversationHistory={false} />);
+    await act(async () => Promise.resolve());
+    fireEvent.change(screen.getByLabelText("Ask a question about your dataset!"), { target: { value: "Find diabetes studies" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+    fireEvent.click(screen.getByRole("button", { name: "All concepts" }));
+    fireEvent.click(screen.getByLabelText("Projects · TITLE"));
+    fireEvent.change(screen.getByLabelText("Revision feedback"), { target: { value: "Keep title" } });
+    const approve = () => screen.getByRole("button", { name: "Approve plan and extract" });
+    const click = () => act(async () => { fireEvent.click(approve()); });
+    const retire = () => {
+      server.release = "after";
+      server.options = { ...runtimeOptions, models: [modelOption("new", "New model")] };
+      server.current = { ...reviewState(), model_name: "old", model_replacement_required: true };
+    };
+    return { server, decisions, approve, click, retire };
+  }
+
+  function expectDraft() {
+    expect(screen.getByLabelText("Projects · TITLE")).toBeChecked();
+    expect(screen.getByLabelText("Revision feedback")).toHaveValue("Keep title");
+    expect(screen.getByRole("button", { name: "All concepts" })).toHaveAttribute("aria-pressed", "true");
+  }
+
+  it("blocks submissions during maintenance and refreshes the catalog without losing edits", async () => {
+    const { server, decisions, approve, click, retire } = await openPlan();
+    server.maintenance = true;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.getByText(/Updating Epi-Agent/)).toBeVisible();
+    expect(approve()).toBeDisabled();
+    await click();
+    expect(decisions).toHaveLength(0);
+    retire();
+    server.maintenance = false;
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(screen.queryByText(/Updating Epi-Agent/)).toBeNull();
+    expectDraft();
+    expect(approve()).toBeDisabled();
+    const picker = screen.getByLabelText("Replacement model");
+    expect(within(picker).queryByText("gpt-5.4-mini")).toBeNull();
+    fireEvent.change(picker, { target: { value: "new" } });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    await click();
+    expect(decisions).toHaveLength(0);
+    await click();
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(decisions).toEqual([{ action: "approve", selected_column_keys: ["projects.project_id", "projects.title"], model_name: "new" }]);
+  });
+
+  it("refreshes on a missed rollout when the resume requires a new model", async () => {
+    const { server, retire, click, decisions, approve } = await openPlan();
+    retire();
+    server.receipt = async () => jsonResponse({ detail: { code: "MODEL_REPLACEMENT_REQUIRED" } }, { status: 409 });
+    await click();
+    expectDraft();
+    expect(approve()).toBeDisabled();
+    expect(within(screen.getByLabelText("Replacement model")).getByText("New model")).toBeVisible();
+    expect(decisions).toHaveLength(1);
+  });
+
+  it.each([502, 409])("waits for readable state after a %i and restores an unconsumed decision", async (status) => {
+    const { server, decisions, approve, click } = await openPlan();
+    server.receipt = async () => new Response(null, { status });
+    server.read = vi.fn(server.read).mockRejectedValueOnce(new TypeError("offline"));
+    await click();
+    expect(approve()).toBeDisabled();
+    expect(screen.getByText(/Checking your review/)).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expectDraft();
+    expect(approve()).toBeEnabled();
+    expect(decisions).toHaveLength(1);
+    expect(screen.getByText(/still pending/i)).toBeVisible();
+  });
+
+  it("keeps a reserved review locked until submission finishes on the server", async () => {
+    const { server, decisions, approve, click } = await openPlan();
+    server.receipt = async () => { throw new TypeError("connection lost"); };
+    server.read = vi.fn(server.read).mockResolvedValueOnce(jsonResponse({
+      ...reviewState(), review_submission_pending: true,
+    }));
+    await click();
+    expect(approve()).toBeDisabled();
+    expect(screen.getByText(/Checking your review/)).toBeVisible();
+    expect(screen.queryByText(/Check your selections and submit again/i)).toBeNull();
+    await click();
+    expect(decisions).toHaveLength(1);
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expectDraft();
+    expect(approve()).toBeEnabled();
+    expect(screen.getByText(/still pending/i)).toBeVisible();
+  });
+
+  it("accepts a lost reply without replay, even before the checkpoint consumes the review", async () => {
+    const { server, decisions, click } = await openPlan();
+    server.receipt = async () => { throw new TypeError("connection lost"); };
+    server.current.run.state = "running";
+    await click();
+    expect(screen.queryByText("Approve plan and extract")).toBeNull();
+    server.current = threadState({ conversation: [{ role: "assistant", id: "a", text: "Extracted." }] });
+    await act(async () => vi.advanceTimersByTimeAsync(1100));
+    expect(screen.getByText("Extracted.")).toBeVisible();
+    expect(decisions).toHaveLength(1);
+  });
+
+  it("detects a changed release between probes without requiring a failed submission", async () => {
+    const { retire, decisions } = await openPlan();
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    retire();
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    expectDraft();
+    expect(screen.getByLabelText("Replacement model")).toHaveValue("");
+    expect(decisions).toHaveLength(0);
+  });
+
+  it("keeps a pending decision disabled on a mismatched thread and accepts only a matching read", async () => {
+    const { server, decisions, click, approve } = await openPlan();
+    server.receipt = async () => { throw new DOMException("Timed out", "TimeoutError"); };
+    server.read = vi.fn(server.read).mockResolvedValueOnce(jsonResponse({ ...reviewState(), thread_id: "foreign" }));
+    await click();
+    expect(approve()).toBeDisabled();
+    expectDraft();
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(approve()).toBeEnabled();
+    expectDraft();
+    expect(decisions).toHaveLength(1);
+  });
+
+  it("offers a fresh choice if the replacement itself disappeared", async () => {
+    const { server, retire, click, decisions } = await openPlan();
+    retire();
+    server.receipt = async () => jsonResponse({ detail: { code: "MODEL_REPLACEMENT_REQUIRED" } }, { status: 409 });
+    await click();
+    fireEvent.change(screen.getByLabelText("Replacement model"), { target: { value: "new" } });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    server.options = { ...runtimeOptions, models: [modelOption("newer", "Latest model")] };
+    server.receipt = async () => jsonResponse({ detail: { code: "MODEL_REPLACEMENT_INVALID", message: "Unsupported model: new" } }, { status: 422 });
+    await click();
+    const picker = screen.getByLabelText("Replacement model");
+    expect(picker).toHaveValue("");
+    expect(within(picker).getByText("Latest model")).toBeVisible();
+    expectDraft();
+    expect(decisions).toHaveLength(2);
+  });
+
+  it("drops local edits when the server has advanced to a different review", async () => {
+    const { server, click, decisions } = await openPlan();
+    server.current.active_interrupt!.id = "next-review";
+    server.receipt = async () => new Response(null, { status: 504 });
+    await click();
+    expect(screen.getByLabelText("Projects · TITLE")).not.toBeChecked();
+    expect(screen.getByLabelText("Revision feedback")).toHaveValue("");
+    expect(decisions).toHaveLength(1);
   });
 });

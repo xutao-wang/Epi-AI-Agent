@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from utils.runtime_defaults import DEFAULT_OPENAI_MODEL
 from utils.model_runtime_profiles import (
     MODEL_RUNTIME_PROFILES,
     ModelRuntimeProfile,
@@ -121,15 +122,13 @@ def build_model_availability(
             "to permit automatic chat and title selection, or configure a regional/geographic model."
         )
 
-    if "gpt-5.6-terra" in automatic:
-        default = "gpt-5.6-terra"
+    bedrock_terra = f"bedrock:openai.{DEFAULT_OPENAI_MODEL}"
+    if DEFAULT_OPENAI_MODEL in automatic:
+        default = DEFAULT_OPENAI_MODEL
+    elif bedrock_terra in automatic:
+        default = bedrock_terra
     elif "claude-opus-5" in automatic:
         default = "claude-opus-5"
-    elif (
-        "bedrock:openai.gpt-5.6-terra" in automatic
-        and all(profiles[mid].provider == "bedrock" for mid in available)
-    ):
-        default = "bedrock:openai.gpt-5.6-terra"
     elif (
         "bedrock:amazon.nova-micro-v1:0" in automatic
         and all(profiles[mid].provider == "bedrock" for mid in available)
@@ -140,7 +139,7 @@ def build_model_availability(
 
     default_provider = profiles[default].provider
     preferred_title = {
-        PROVIDER_OPENAI: "gpt-5.6-luna",
+        PROVIDER_OPENAI: DEFAULT_OPENAI_MODEL,
         PROVIDER_ANTHROPIC: "claude-haiku-4-5",
     }.get(default_provider, default)
     title = preferred_title if preferred_title in automatic else default

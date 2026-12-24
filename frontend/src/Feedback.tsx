@@ -11,10 +11,11 @@ const drafts = new Map<string, FeedbackDraft>();
 interface Props {
   submit: (payload: FeedbackPayload) => Promise<FeedbackResult>;
   initialName?: string;
+  paused?: boolean;
   ownerId?: string;
 }
 
-export default function Feedback({ submit, initialName = "", ownerId = "local-user" }: Props) {
+export default function Feedback({ submit, paused, initialName = "", ownerId = "local-user" }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const restored = drafts.get(ownerId);
@@ -28,7 +29,7 @@ export default function Feedback({ submit, initialName = "", ownerId = "local-us
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (submitting.current || !name.trim() || !message.trim()) return;
+    if (paused || submitting.current || !name.trim() || !message.trim()) return;
     const previous = pendingSubmission.current;
     const payload = previous?.name === name.trim() && previous.message === message.trim()
       ? previous : { id: crypto.randomUUID(), name: name.trim(), message: message.trim() };
@@ -81,9 +82,10 @@ export default function Feedback({ submit, initialName = "", ownerId = "local-us
             setMessage(event.target.value); setSent(false);
             drafts.set(ownerId, { name, message: event.target.value, submission: pendingSubmission.current });
           }} />
+        {paused && <p role="status">Reconnecting. You can send feedback when service resumes.</p>}
         {error ? <p className="feedback-error" role="alert">{error}</p> : null}
         {sent ? <p className="feedback-success" role="status">Thank you! Your feedback has been received.</p> : null}
-        <button className="feedback-send" type="submit" disabled={busy || !name.trim() || !message.trim()}>
+        <button className="feedback-send" type="submit" disabled={paused || busy || !name.trim() || !message.trim()}>
           {busy ? "Sending…" : "Send feedback"}
         </button>
       </form>

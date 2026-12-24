@@ -304,7 +304,7 @@ class RunCustomPythonTool:
                 for reference in figure_references
             ],
         )
-        prior_analysis_run, reviewer_feedback = analysis_revision(context)
+        prior_analysis_run, reviewer_feedback = analysis_revision(context, input_dataset=run.dataset)
         run_reference = save_analysis_run(
             context.artifact_store,
             run,

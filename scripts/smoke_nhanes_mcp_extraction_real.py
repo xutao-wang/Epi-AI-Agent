@@ -19,7 +19,7 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-MODEL = "bedrock:openai.gpt-5.6-terra"
+MODEL = "bedrock:openai.gpt-6.1-terra"
 
 
 def application():

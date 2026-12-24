@@ -508,6 +508,7 @@ class ApiThreadState(BaseModel):
     tool_tracking_version: str | None = None
     tool_executions: list[dict[str, Any]] = Field(default_factory=list)
     active_interrupt: ActiveInterrupt | None = None
+    review_submission_pending: bool = False
     datasets: list[DatasetSummary] = Field(default_factory=list)
     file_artifacts: list[FileArtifactSummary] = Field(default_factory=list)
     output: dict[str, Any] = Field(default_factory=dict)
@@ -585,6 +586,7 @@ class ResumeInterruptAccepted(BaseModel):
 class ResumeInterruptRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    model_name: str | None = None
     action: Literal["approve", "revise", "cancel", "answer", "continue"]
     selected_column_keys: list[str] | None = None
     review_concept_id: str | None = Field(default=None, min_length=1, max_length=500)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from typing import Any
 
 from langgraph.types import interrupt
@@ -163,10 +164,15 @@ def _review_payload(
     assignments: list[dict[str, Any]] = []
     clinical_concepts: list[dict[str, Any]] = []
     seen_fields: set[tuple[str, str, str]] = set()
-    for concept in concepts:
-        concept_id = str(
-            concept.get("concept_id") or concept.get("id") or ""
-        ).strip()
+    # The grouping code and step-by-step feedback both key by concept ID.
+    # Disambiguate repeated IDs only in the review, leaving the saved plan intact.
+    ids = Counter(c["concept_id"].strip() for c in concepts)
+    for index, concept in enumerate(concepts, 1):
+        concept_id = concept["concept_id"].strip()
+        if not concept_id or ids[concept_id] > 1:
+            concept_id = f"review-{index}"
+            while concept_id in ids:
+                concept_id = "_" + concept_id
         label = str(concept.get("label") or concept_id).strip()
         fields = _concept_fields(concept)
         presented_fields: list[dict[str, Any]] = []
@@ -905,7 +911,10 @@ class RequestDatasetPlanReviewTool:
         scope = decision.get("review_concept_id")
         scoped_concept = None
         if "review_concept_id" in decision:
-            scoped_concept = next((concept for concept in plan.concepts if concept.concept_id == str(scope or "").strip()), None)
+            scoped_concept = next((
+                group for group in payload["view"]["concept_groups"]
+                if group["kind"] == "clinical" and group["concept_id"] == str(scope or "").strip()
+            ), None)
             if action != "revise" or scoped_concept is None:
                 raise ToolExecutionError("REVIEW_DECISION_INVALID", "Revision concept must belong to the active plan review.", recoverable=True)
         selected = decision.get("selected_column_keys")
@@ -986,8 +995,8 @@ class RequestDatasetPlanReviewTool:
             for concept in plan.concepts for field in concept.fields
         }
         review_context = {
-            "concept_id": scoped_concept.concept_id if scoped_concept else None,
-            "concept_label": scoped_concept.label if scoped_concept else None,
+            "concept_id": scoped_concept["concept_id"] if scoped_concept else None,
+            "concept_label": scoped_concept["concept_label"] if scoped_concept else None,
             "selected_column_keys": selected_keys_for_revision,
             "excluded_column_keys": sorted(original_keys - set(selected_keys_for_revision)),
             "selection_empty": not bool(selected_keys_for_revision),

@@ -3,6 +3,23 @@ import json
 from .joins import join_operation
 
 
+_MAPPING_EXAMPLE = {
+    "cycle_mappings": [
+        {
+            "cycle": cycle,
+            "tables": {
+                "demographics": {
+                    "table": table,
+                    "columns": {"SEQN": "SEQN"},
+                    "compatibility": "SEQN identifies a participant within this release.",
+                }
+            },
+        }
+        for cycle, table in (("2015-2016", "DEMO_I"), ("2017-2018", "DEMO_J"))
+    ]
+}
+
+
 NHANES_GUIDANCE = """For the configured Black Swan NHANES cycles, use this workflow for discovery when
 the selected study's discovery_provider_kind is nhanes_mcp. Use it for execution when the exact
 approved plan uses a nhanes_mcp source, identified by its source references and CDC codebook pins.
@@ -38,6 +55,10 @@ If the requested release is outside the enabled catalog, explain that boundary a
 For requests covering two or more complete releases, choose study_id nhanes-multi-cycle and logical source blackswan-multi-cycle.
 Supply cycle on each nhanes-search and nhanes-codebooks call in that study. Use cycle_mappings, an ordered list
 of {cycle, tables: {logical_table: {table: physical_table, columns: {logical_column: physical_column}, compatibility: reviewed scientific rationale}}}.
+Example of the cycle_mappings field inside plan for a participant key alone:
+""" + json.dumps(_MAPPING_EXAMPLE) + """
+Use only the requested releases. Replace the example with the tables, columns and compatibility evidence
+from the inspected codebooks for each release. Supply the array directly, without encoding it as a string.
 Map SEQN to SEQN and every required field, filter, reduction and join within every release. Use logical names in plan operations.
 Review comparability of definitions, units and codes. Pooled extraction generates CYCLE from each approved release and always returns it.
 The generated CYCLE has no physical CDC input column. Omit the generated CYCLE from concepts, required_fields,
@@ -69,6 +90,10 @@ Do not add SEQN to concepts. Join keys in other tables are support fields. Start
 both keys are SEQN as documented in each codebook. Put only joins in operations. No relationship profiling or package-only
 catalog searches are needed for this provider. Preserve the full survey design sample and domain
 fields when the request calls for subpopulation survey estimation; state deferred analytic filters.
+For Taylor variance of a survey-weighted mean, total weighted residual scores by PSU within stratum.
+Keep design PSUs with zero domain score. With m design PSUs in a stratum, multiply the sum of
+squared deviations of the PSU totals by m/(m-1). Then divide the summed variance by the squared
+domain weight if the scores were not already normalized by it. Use appropriate design degrees of freedom.
 For actual cohort filters, supply human descriptions and structured value_constraints only,
 or a canonical predicate with its exact referenced_columns for OR/AND/NOT and NULL conditions. Never give both forms. Use =, <>, <, <=, >, >=, IN, NOT IN, IS NULL, IS NOT NULL, ILIKE.
 Multiple constraints are AND. Repeated-table reductions use group_by on that table's SEQN.

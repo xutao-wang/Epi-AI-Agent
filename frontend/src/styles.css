@@ -2297,3 +2297,25 @@ select {
   outline: 2px solid #0969da;
   outline-offset: 2px;
 }
+
+.deployment-notice {
+  position: sticky;
+  top: 8px;
+  z-index: 4;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid #8db9de;
+  border-radius: 8px;
+  background: #edf6ff;
+  color: #153e60;
+  line-height: 1.5;
+}
+
+.conversation-section .model-replacement-notice {
+  margin: 16px 0;
+}
+
+.model-replacement-notice select {
+  width: 100%;
+  min-width: 0;
+}

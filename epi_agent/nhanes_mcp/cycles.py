@@ -92,6 +92,15 @@ def _reject_single_release_pooling(cycle):
     )
 
 
+def _mapping_differences(kind, required, mapped):
+    differences = []
+    if missing := required - mapped:
+        differences.append(f"Missing {kind} keys: {sorted(missing)}.")
+    if unexpected := mapped - required:
+        differences.append(f"Unexpected {kind} keys: {sorted(unexpected)}.")
+    return " ".join(differences)
+
+
 def selected_mappings(plan, source):
     from epi_agent.db_rag.tools import _plan_output_fields
 
@@ -121,7 +130,8 @@ def selected_mappings(plan, source):
         if cycle_input_tables != mapped_cycle_tables:
             _reject_generated_cycle(f"The logical CYCLE input and {m.cycle} column mappings do not match.")
         if tables != m.tables.keys():
-            reject(f"Logical tables differ from the required inputs for {m.cycle}: {sorted(tables ^ m.tables.keys())}")
+            reject(f"Logical tables differ from the required inputs for {m.cycle}. "
+                   f"{_mapping_differences('table', tables, m.tables.keys())}")
         physical, columns = {}, {}
         for t in sorted(tables):
             mapping = m.tables[t]
@@ -129,8 +139,8 @@ def selected_mappings(plan, source):
             if not mapping.compatibility.strip():
                 reject(f"Review compatibility for {t} in {m.cycle}")
             if inputs[t] != mapping.columns.keys():
-                reject(f"Mapped columns differ from the required inputs for {m.cycle} {t}: "
-                       f"{sorted(inputs[t] ^ mapping.columns.keys())}")
+                reject(f"Mapped columns differ from the required inputs for {m.cycle} {t}. "
+                       f"{_mapping_differences('column', inputs[t], mapping.columns.keys())}")
             if mapping.columns.get("SEQN") != "SEQN" or len(set(mapping.columns.values())) != len(mapping.columns):
                 reject(f"Map distinct physical fields and the participant SEQN for {t} in {m.cycle}")
             for c, name in mapping.columns.items():
@@ -171,6 +181,12 @@ def bind(plan, context, source):
                        and r.provenance.get("thread_id", context.thread_id) == context.thread_id
                        and (not pinned or pinned.get(key) == r.id)]
             if not matches:
+                if source.cycles and not pinned:
+                    reject(
+                        f"Missing {physical} for {cycle}. Single-cycle codebooks cannot satisfy a multi-cycle plan. "
+                        f"Call nhanes-codebooks with study_id={plan.study_id} and cycle={cycle}. "
+                        "Use the same study_id with each release's own cycle and include all mapped fields, including SEQN."
+                    )
                 reject(f"Inspect exact CDC codebooks with nhanes-codebooks for {cycle} {physical}")
             record = matches[-1]
             owner = record.provenance.get("owner_key")

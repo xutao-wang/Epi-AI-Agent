@@ -374,6 +374,8 @@ class ArtifactStore(Protocol):
 
     def nhanes_pending_ancestors(self, lineage: dict[str, Any]) -> tuple[ArtifactRef, ...]: ...
 
+    def require_nhanes_review_closure(self, dataset: Any, *, thread_id: str) -> None: ...
+
     def activate_dataset(
         self,
         reference: ArtifactRef,

@@ -4,7 +4,8 @@ import base64
 from copy import deepcopy
 import csv
 from concurrent.futures import ThreadPoolExecutor
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import io
@@ -299,6 +300,10 @@ class ModelReplacementRequiredError(RuntimeError):
         )
 
 
+class InvalidModelReplacementError(ValueError):
+    pass
+
+
 class StaleInterruptError(RuntimeError):
     def __init__(self, interrupt_id: str) -> None:
         self.interrupt_id = interrupt_id
@@ -386,6 +391,30 @@ class ReadOnlyCheckpointSnapshot:
     values: dict[str, Any]
     next: tuple[str, ...]
     interrupts: tuple[Any, ...]
+
+    @classmethod
+    def from_saved(cls, saved: Any) -> "ReadOnlyCheckpointSnapshot":
+        channel_values = dict(saved.checkpoint.get("channel_values") or {})
+        root = channel_values.get("__root__")
+        values = dict(root) if isinstance(root, dict) else channel_values
+        next_nodes = tuple(
+            key.removeprefix("branch:to:")
+            for key in channel_values
+            if key.startswith("branch:to:")
+        )
+        interrupts: list[Any] = []
+        for _task_id, channel, value in list(saved.pending_writes or []):
+            if channel != "__interrupt__":
+                continue
+            if isinstance(value, (list, tuple)):
+                interrupts.extend(value)
+            else:
+                interrupts.append(value)
+        return cls(
+            values=values,
+            next=next_nodes,
+            interrupts=tuple(interrupts),
+        )
 
 
 def _matches_versioned_identity(
@@ -951,6 +980,29 @@ class ApiGraphRunner:
                 config,
                 subgraphs=True,
             )
+            with self._lock:
+                if isinstance(getattr(snapshot, "config", None), dict):
+                    job.durable_config = deepcopy(snapshot.config)
+                job.status["steps"] += 1
+                job.status["updated_at"] = time.time()
+            thread = threading.Thread(
+                target=self._run_reserved,
+                kwargs={
+                    "thread_id": thread_id,
+                    "initial_payload": None,
+                    "max_steps": max_steps,
+                    "timeout_seconds": timeout_seconds,
+                    "job": job,
+                    "monotonic_started_at": time.monotonic(),
+                    "checkpoint_config": config,
+                },
+                daemon=True,
+            )
+            with self._lock:
+                if self._jobs.get(thread_id) is job and not job.token.cancelled:
+                    thread.start()
+                job.transition_complete.set()
+            return True
         except RunCancelled:
             job.transition_complete.set()
             return True
@@ -963,29 +1015,6 @@ class ApiGraphRunner:
             if cancelled:
                 return True
             raise
-        with self._lock:
-            if isinstance(getattr(snapshot, "config", None), dict):
-                job.durable_config = deepcopy(snapshot.config)
-            job.status["steps"] += 1
-            job.status["updated_at"] = time.time()
-        thread = threading.Thread(
-            target=self._run_reserved,
-            kwargs={
-                "thread_id": thread_id,
-                "initial_payload": None,
-                "max_steps": max_steps,
-                "timeout_seconds": timeout_seconds,
-                "job": job,
-                "monotonic_started_at": time.monotonic(),
-                "checkpoint_config": config,
-            },
-            daemon=True,
-        )
-        with self._lock:
-            if self._jobs.get(thread_id) is job and not job.token.cancelled:
-                thread.start()
-            job.transition_complete.set()
-        return True
 
     def run_until_blocked(
         self,
@@ -1060,12 +1089,27 @@ class ApiGraphRunner:
             job.status["updated_at"] = time.time()
             store()
 
-        def finish_for_snapshot(snapshot: Any) -> dict[str, Any] | None:
-            if snapshot is None:
-                return finish("done")
+        def finish_timeout() -> dict[str, Any]:
+            return finish(
+                "timeout",
+                f"Graph run exceeded timeout_seconds={timeout_seconds:g}",
+                error_code="WORKFLOW_TIMEOUT",
+                user_message=(
+                    "The workflow exceeded the selected model's deadline. "
+                    "Error: WORKFLOW_TIMEOUT"
+                ),
+            )
 
+        def finish_for_snapshot(snapshot: Any) -> dict[str, Any] | None:
+            # A blocking invoke can cross the deadline while saving a review.
+            # Keep its activity open so the decision resumes the same run.
             if _has_blocking_interrupt(snapshot):
+                if timed_out():
+                    _LOGGER.info("Graph paused for review after the %gs workflow deadline", timeout_seconds)
                 return finish("interrupted")
+
+            if timed_out():
+                return finish_timeout()
 
             if not list(getattr(snapshot, "next", None) or []):
                 return finish("done")
@@ -1085,18 +1129,9 @@ class ApiGraphRunner:
             return None
 
         try:
-            if timed_out():
-                return finish(
-                    "timeout",
-                    f"Graph run exceeded timeout_seconds={timeout_seconds:g}",
-                    error_code="WORKFLOW_TIMEOUT",
-                    user_message=(
-                        "The workflow exceeded the selected model's deadline. "
-                        "Error: WORKFLOW_TIMEOUT"
-                    ),
-                )
-
             if initial_payload is not None:
+                if timed_out():
+                    return finish_timeout()
                 try:
                     with bind_cancellation(job.token):
                         self._invoke(initial_payload, config)
@@ -1111,17 +1146,6 @@ class ApiGraphRunner:
                 update_step()
 
             while True:
-                if timed_out():
-                    return finish(
-                        "timeout",
-                        f"Graph run exceeded timeout_seconds={timeout_seconds:g}",
-                        error_code="WORKFLOW_TIMEOUT",
-                        user_message=(
-                            "The workflow exceeded the selected model's "
-                            "deadline. Error: WORKFLOW_TIMEOUT"
-                        ),
-                    )
-
                 snapshot = self.app.get_state(config, subgraphs=True)
                 result = finish_for_snapshot(snapshot)
                 if result is not None:
@@ -1234,6 +1258,8 @@ class ThreadRuntime:
     credential_session_id: str | None = None
     release_when_idle: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    submitting_session_id: str | None = None
+    review_submission_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -1362,6 +1388,30 @@ class ReportAgentApiRuntime:
             self._threads[(owner_user_id, thread_id)] = thread
         return thread_id
 
+    @contextmanager
+    def _submitting(
+        self, identity: RequestIdentity, thread_id: str, *, review: bool = False,
+    ) -> Iterator[ThreadRuntime]:
+        # A replacement builds a new runner. Reserve the conversation first,
+        # so another submission or a maintenance drain cannot race the handoff.
+        thread = self._require_owned_thread(identity, thread_id)
+        with self._lock:
+            if self._threads.get((identity.owner_user_id, thread_id)) is not thread:
+                raise KeyError(thread_id)
+            if thread.submitting_session_id is not None:
+                raise ThreadAlreadyRunningError(thread_id)
+            thread.submitting_session_id = identity.session_id
+            thread.review_submission_pending = review
+        try:
+            yield thread
+        finally:
+            with self._lock:
+                thread.submitting_session_id = None
+                thread.review_submission_pending = False
+
+    def _thread_is_busy(self, thread_id: str, thread: ThreadRuntime) -> bool:
+        return thread.submitting_session_id is not None or self._thread_is_running(thread_id, thread)
+
     def release_session(self, owner_user_id: str, session_id: str) -> None:
         pending: list[tuple[tuple[str, str], ThreadRuntime]] = []
         with self._lock:
@@ -1369,11 +1419,11 @@ class ReportAgentApiRuntime:
                 (key, thread)
                 for key, thread in self._threads.items()
                 if key[0] == owner_user_id
-                and thread.credential_session_id == session_id
+                and session_id in {thread.credential_session_id, thread.submitting_session_id}
             ]
             for key, thread in matches:
                 with thread._lock:
-                    if self._thread_is_running(key[1], thread):
+                    if self._thread_is_busy(key[1], thread):
                         thread.release_when_idle = True
                         pending.append((key, thread))
                     else:
@@ -1399,10 +1449,13 @@ class ReportAgentApiRuntime:
     def active_run_count(self) -> int:
         with self._lock:
             threads = tuple(self._threads.items())
+        # Include the handoff on saved conversations. A new conversation's
+        # empty START checkpoint remains idle until its first run is reserved.
         return sum(
             1
             for (_owner, thread_id), thread in threads
-            if self._thread_is_running(thread_id, thread)
+            if (thread.locked and thread.submitting_session_id is not None)
+            or self._thread_is_running(thread_id, thread)
         )
 
     @staticmethod
@@ -1418,7 +1471,7 @@ class ReportAgentApiRuntime:
         thread: ThreadRuntime,
         session_id: str,
     ) -> None:
-        while self._thread_is_running(key[1], thread):
+        while self._thread_is_busy(key[1], thread):
             time.sleep(0.01)
         with self._lock:
             with thread._lock:
@@ -1602,7 +1655,6 @@ class ReportAgentApiRuntime:
             )
         if thread is None:
             raise TypeError("thread runtime is required")
-        resolved_key = str(provider_api_key or "").strip()
         with self._lock:
             with thread._lock:
                 if thread.app is not None and (
@@ -1616,33 +1668,45 @@ class ReportAgentApiRuntime:
                         raise ThreadAlreadyRunningError(thread.thread_id)
                     self._clear_graph(thread)
                 if thread.app is None:
-                    thread_id = thread.thread_id
-                    context = GraphBuildContext(
-                        owner_user_id=identity.owner_user_id,
-                        session_id=identity.session_id,
-                        thread_id=thread_id,
-                        provider_api_key=resolved_key,
-                        storage=self._graph_storage(identity, thread_id),
-                    )
-                    try:
-                        inspect.signature(self.graph_factory).bind(
-                            thread.settings,
-                            context,
-                        )
-                    except (TypeError, ValueError):
-                        thread.app = self.graph_factory(thread.settings)
-                    else:
-                        if not resolved_key and identity.session_id != LOCAL_SESSION_ID:
-                            raise ValueError("provider_api_key is required")
-                        thread.app = self.graph_factory(thread.settings, context)
-                    thread.runner = ApiGraphRunner(
-                        thread.app,
-                        after_invoke=lambda: self._acknowledge_durable_execution_artifacts(identity, thread_id),
+                    thread.app, thread.runner = self._new_graph(
+                        identity, thread.thread_id, thread.settings, provider_api_key,
                     )
                     thread.credential_session_id = identity.session_id
                     thread.release_when_idle = False
                 assert thread.runner is not None
                 return thread.app, thread.runner
+
+    def _new_graph(
+        self,
+        identity: RequestIdentity,
+        thread_id: str,
+        settings: RuntimeSettings,
+        provider_api_key: str | None,
+    ) -> tuple[Any, ApiGraphRunner]:
+        resolved_key = str(provider_api_key or "").strip()
+        context = GraphBuildContext(
+            owner_user_id=identity.owner_user_id,
+            session_id=identity.session_id,
+            thread_id=thread_id,
+            provider_api_key=resolved_key,
+            storage=self._graph_storage(identity, thread_id),
+        )
+        try:
+            inspect.signature(self.graph_factory).bind(
+                settings,
+                context,
+            )
+        except (TypeError, ValueError):
+            app = self.graph_factory(settings)
+        else:
+            if not resolved_key and identity.session_id != LOCAL_SESSION_ID:
+                raise ValueError("provider_api_key is required")
+            app = self.graph_factory(settings, context)
+        runner = ApiGraphRunner(
+            app,
+            after_invoke=lambda: self._acknowledge_durable_execution_artifacts(identity, thread_id),
+        )
+        return app, runner
 
     @staticmethod
     def _bound_graph(thread: ThreadRuntime) -> tuple[Any, ApiGraphRunner]:
@@ -1661,27 +1725,7 @@ class ReportAgentApiRuntime:
             saved = saver.get_tuple(self._checkpoint_config(identity, thread_id))
         if saved is None:
             return None
-        channel_values = dict(saved.checkpoint.get("channel_values") or {})
-        root = channel_values.get("__root__")
-        values = dict(root) if isinstance(root, dict) else channel_values
-        next_nodes = tuple(
-            key.removeprefix("branch:to:")
-            for key in channel_values
-            if key.startswith("branch:to:")
-        )
-        interrupts: list[Any] = []
-        for _task_id, channel, value in list(saved.pending_writes or []):
-            if channel != "__interrupt__":
-                continue
-            if isinstance(value, (list, tuple)):
-                interrupts.extend(value)
-            else:
-                interrupts.append(value)
-        return ReadOnlyCheckpointSnapshot(
-            values=values,
-            next=next_nodes,
-            interrupts=tuple(interrupts),
-        )
+        return ReadOnlyCheckpointSnapshot.from_saved(saved)
 
     def _acknowledge_durable_execution_artifacts(
         self,
@@ -2156,10 +2200,26 @@ class ReportAgentApiRuntime:
         if text is None:
             raise TypeError("text is required")
         attachment_ids = list(attachment_ids or [])
-        thread = self._require_owned_thread(identity, thread_id)
+        with self._submitting(identity, thread_id) as thread:
+            self._submit_message(
+                identity, thread_id, thread, text, attachment_ids, model_name, provider_api_key,
+            )
+
+    def _submit_message(
+        self,
+        identity: RequestIdentity,
+        thread_id: str,
+        thread: ThreadRuntime,
+        text: str,
+        attachment_ids: list[str],
+        model_name: str | None,
+        provider_api_key: str | None,
+    ) -> None:
         if not thread.model_available:
             if not model_name:
                 raise ModelReplacementRequiredError(thread.settings.model_name)
+            if _has_blocking_interrupt(self._snapshot(identity, thread_id, thread)):
+                raise ThreadAwaitingReviewError(thread_id)
             replacement = self._normalize_executable_settings(
                 {"model_name": model_name}
             )
@@ -2524,30 +2584,34 @@ class ReportAgentApiRuntime:
                 session_id=LOCAL_SESSION_ID,
             )
         assert thread_id is not None
-        if not self._assert_conversation_mutable(
-            identity,
-            thread_id,
-            allow_awaiting_review=True,
-        ):
+        try:
+            with self._submitting(identity, thread_id) as thread:
+                if not self._assert_conversation_mutable(
+                    identity,
+                    thread_id,
+                    allow_awaiting_review=True,
+                ):
+                    return False
+                if thread.app is not None and hasattr(thread.app, "checkpointer"):
+                    app, _runner = self._bound_graph(thread)
+                    app.checkpointer.delete_thread(
+                        self._checkpoint_config(identity, thread_id)["configurable"]["thread_id"]
+                    )
+                elif self.checkpoint_path is not None:
+                    with SqliteSaver.from_conn_string(str(self.checkpoint_path)) as saver:
+                        saver.delete_thread(
+                            self._checkpoint_config(identity, thread_id)["configurable"]["thread_id"]
+                        )
+                if self._attachment_store is not None:
+                    self._attachment_store.delete_thread(self._attachment_scope(identity, thread_id))
+                self._activity_call("delete_thread", thread_id)
+                assert self.history_store is not None
+                deleted = self.history_store.delete(identity.owner_user_id, thread_id)
+                with self._lock:
+                    self._threads.pop((identity.owner_user_id, thread_id), None)
+                return deleted
+        except KeyError:
             return False
-        thread = self._thread(identity, thread_id)
-        if thread.app is not None and hasattr(thread.app, "checkpointer"):
-            app, _runner = self._bound_graph(thread)
-            app.checkpointer.delete_thread(
-                self._checkpoint_config(identity, thread_id)["configurable"]["thread_id"]
-            )
-        elif self.checkpoint_path is not None:
-            with SqliteSaver.from_conn_string(str(self.checkpoint_path)) as saver:
-                saver.delete_thread(
-                    self._checkpoint_config(identity, thread_id)["configurable"]["thread_id"]
-                )
-        if self._attachment_store is not None:
-            self._attachment_store.delete_thread(self._attachment_scope(identity, thread_id))
-        self._activity_call("delete_thread", thread_id)
-        with self._lock:
-            self._threads.pop((identity.owner_user_id, thread_id), None)
-        assert self.history_store is not None
-        return self.history_store.delete(identity.owner_user_id, thread_id)
 
     def stage_attachments(
         self,
@@ -2716,6 +2780,7 @@ class ReportAgentApiRuntime:
         interrupt_id: str | dict[str, Any],
         payload: dict[str, Any] | None = None,
         *,
+        model_name: str | None = None,
         provider_api_key: str | None = None,
     ) -> None:
         if not isinstance(identity, RequestIdentity):
@@ -2730,20 +2795,100 @@ class ReportAgentApiRuntime:
             )
         if payload is None or not isinstance(interrupt_id, str):
             raise TypeError("payload is required")
-        thread = self._require_owned_thread(identity, thread_id)
-        thread.locked = True
-        self._ensure_graph(identity, thread, provider_api_key)
+
+        def validate(snapshot: Any) -> tuple[str, dict[str, Any]]:
+            active = _active_interrupt(snapshot, _projection_values(snapshot))
+            if active is None or active.id != interrupt_id:
+                raise StaleInterruptError(interrupt_id)
+            return active.type, validate_resume_decision(active.model_dump(mode="json"), payload)
+
+        with self._submitting(identity, thread_id, review=True) as thread:
+            if self._thread_is_running(thread_id, thread):
+                raise ThreadAlreadyRunningError(thread_id)
+            replacement = None
+            if not thread.model_available:
+                # The old profile may no longer exist, even for a valid review.
+                saved = self._snapshot(identity, thread_id, thread)
+                if saved is not None:
+                    validate(saved)
+                if model_name is None:
+                    raise ModelReplacementRequiredError(thread.settings.model_name)
+                if model_name not in self.models:
+                    raise InvalidModelReplacementError(f"Unsupported model: {model_name}")
+                replacement = self._normalize_executable_settings({"model_name": model_name})
+                app, runner = self._new_graph(identity, thread_id, replacement, provider_api_key)
+            elif thread.app is None:
+                # A cold review already owns its reservation. Build outside the
+                # runtime lock so state and drain checks can see that reservation.
+                app, runner = self._new_graph(identity, thread_id, thread.settings, provider_api_key)
+                thread.app, thread.runner = app, runner
+                thread.credential_session_id = identity.session_id
+            else:
+                app, runner = self._ensure_graph(identity, thread, provider_api_key)
+
+            snapshot = app.get_state(self._checkpoint_config(identity, thread_id), subgraphs=True)
+            interrupt_type, resume_payload = validate(snapshot)
+            if thread.model_available and model_name is not None:
+                raise InvalidModelReplacementError("The model is locked for this conversation.")
+
+            previous = thread.settings
+            if replacement is not None:
+                if self.history_store is not None and not self.history_store.set_model(
+                    identity.owner_user_id, thread_id, replacement.model_name,
+                ):
+                    raise KeyError(thread_id)
+                thread.settings = replacement
+                thread.app, thread.runner = app, runner
+                thread.credential_session_id = identity.session_id
+                thread.model_available = True
+            try:
+                self._start_resume(
+                    identity, thread_id, thread, interrupt_id, resume_payload, _projection_values(snapshot),
+                )
+            except Exception as exc:
+                # A post-invoke read or worker launch may fail after the
+                # decision was committed. Keep its model unless the request
+                # was refused or the original review is still pending.
+                if replacement is not None and (
+                    isinstance(exc, ThreadAlreadyRunningError)
+                    or self._review_still_pending(identity, thread, interrupt_id)
+                ):
+                    thread.settings = previous
+                    thread.model_available = False
+                    self._clear_graph(thread)
+                    if self.history_store is not None:
+                        self.history_store.set_model(identity.owner_user_id, thread_id, previous.model_name)
+                raise
+            thread.locked = True
+            self._activity_call("resume", thread_id, interrupt_type)
+            if self.history_store is not None:
+                self.history_store.touch(identity.owner_user_id, thread_id)
+
+    def _review_still_pending(
+        self, identity: RequestIdentity, thread: ThreadRuntime, interrupt_id: str,
+    ) -> bool:
+        try:
+            saved = self._read_only_checkpoint(identity, thread.thread_id)
+            if saved is None:
+                saved = self._snapshot(identity, thread.thread_id, thread)
+            return any(
+                getattr(event, "id", None) == interrupt_id
+                for event in getattr(saved, "interrupts", ())
+            )
+        except Exception:
+            _LOGGER.warning("Unable to confirm the saved review after a resume failure")
+            return False
+
+    def _start_resume(
+        self,
+        identity: RequestIdentity,
+        thread_id: str,
+        thread: ThreadRuntime,
+        interrupt_id: str,
+        resume_payload: dict[str, Any],
+        values: dict[str, Any],
+    ) -> None:
         app, runner = self._bound_graph(thread)
-        snapshot = app.get_state(self._checkpoint_config(identity, thread_id), subgraphs=True)
-        values = _projection_values(snapshot)
-        active_interrupt = _active_interrupt(snapshot, values)
-        if active_interrupt is None or active_interrupt.id != interrupt_id:
-            raise StaleInterruptError(interrupt_id)
-        interrupt_type = active_interrupt.type
-        resume_payload = validate_resume_decision(
-            active_interrupt.model_dump(mode="json"),
-            payload,
-        )
         if resume_payload.get("action") == "answer":
             resume_payload["_clarification_interrupt_id"] = interrupt_id
         try:
@@ -2809,9 +2954,6 @@ class ReportAgentApiRuntime:
             )
         if not started:
             raise ThreadAlreadyRunningError(thread_id)
-        self._activity_call("resume", thread_id, interrupt_type)
-        if self.history_store is not None:
-            self.history_store.touch(identity.owner_user_id, thread_id)
 
     def _conversation_cost(self, identity: RequestIdentity | str, thread_id: str) -> ConversationCost | None:
         if self.conversation_cost_store is None:
@@ -2842,6 +2984,7 @@ class ReportAgentApiRuntime:
         else:
             thread_id = identity
         thread = self._thread(identity, thread_id)
+        review_pending = thread.review_submission_pending
         if isinstance(identity, RequestIdentity):
             self._acknowledge_durable_execution_artifacts(identity, thread_id)
         stored_profile = self.registered_models.get(thread.settings.model_name)
@@ -2855,6 +2998,10 @@ class ReportAgentApiRuntime:
                 session_id=LOCAL_SESSION_ID,
             )
             self._ensure_graph(local_identity, thread, None)
+        if thread.submitting_session_id is not None:
+            # A concurrent read may project the checkpoint but must not rebind
+            # a provider or recover nodes during a submission.
+            provider_api_key = None
         if provider_api_key is not None and thread.model_available:
             if not isinstance(identity, RequestIdentity):
                 raise TypeError("identity must be a RequestIdentity")
@@ -2869,6 +3016,7 @@ class ReportAgentApiRuntime:
                     run_status=_idle_status(),
                     runtime_settings=thread.settings,
                     runtime_settings_locked=thread.locked,
+                    review_submission_pending=review_pending or thread.review_submission_pending,
                     model_label=model_label,
                     model_available=thread.model_available,
                     embedding_startup_status=self.embedding_startup_status,
@@ -2890,6 +3038,7 @@ class ReportAgentApiRuntime:
                 run_status=_idle_status(),
                 runtime_settings=thread.settings,
                 runtime_settings_locked=thread.locked,
+                review_submission_pending=review_pending or thread.review_submission_pending,
                 model_label=model_label,
                 model_available=thread.model_available,
                 embedding_startup_status=self.embedding_startup_status,
@@ -2928,6 +3077,7 @@ class ReportAgentApiRuntime:
             run_status=run_status,
             runtime_settings=thread.settings,
             runtime_settings_locked=thread.locked,
+            review_submission_pending=review_pending or thread.review_submission_pending,
             model_label=model_label,
             model_available=thread.model_available,
             embedding_startup_status=self.embedding_startup_status,
@@ -2965,6 +3115,7 @@ class ReportAgentApiRuntime:
             run_status=run_status,
             runtime_settings=thread.settings,
             runtime_settings_locked=thread.locked,
+            review_submission_pending=review_pending or thread.review_submission_pending,
             model_label=model_label,
             model_available=thread.model_available,
             activity_runs=self._activity_runs(thread_id),
@@ -3761,6 +3912,7 @@ def project_thread_state(
     run_status: dict[str, Any],
     runtime_settings: RuntimeSettings | None = None,
     runtime_settings_locked: bool = False,
+    review_submission_pending: bool = False,
     model_label: str = "",
     model_available: bool = True,
     activity_runs: list[ActivityRun] | None = None,
@@ -3850,6 +4002,7 @@ def project_thread_state(
         tool_tracking_version=tracking_version if tool_executions is not None else None,
         tool_executions=list(tool_executions or []),
         active_interrupt=interrupt,
+        review_submission_pending=review_submission_pending,
         datasets=_datasets(values),
         file_artifacts=_file_artifacts(values),
         output=dict(values.get("output") or {}),

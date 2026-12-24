@@ -115,3 +115,16 @@ def test_exact_outputs_include_cte_and_union_lineage(runtime, sql):
 def test_support_fields_are_allowed_without_becoming_outputs(runtime, sql):
     _, _, database, fields = runtime
     assert validate_extraction_sql(sql=sql, database_path=database, approved_tables=['participants'], approved_columns=fields, approved_output_columns=fields[:2]).sql == sql
+
+
+def test_native_generic_study_preserves_historical_join_reference_serialization(runtime):
+    context, reference, _, _ = runtime
+    raw = context.artifact_store.require(reference).content
+    op, = raw["operations"]
+    op["field_refs"][0]["predicate"] = "extension on generic annotation"
+    op["key_pairs"] = [{"left_column": "id", "right_column": "id", "extension": "local"}]
+    draft = build_db_rag_tool_registry().invoke("dbrag-save_dataset_plan", {"plan": raw}, context=context).artifacts[0]
+    saved, = context.artifact_store.require(draft).content["operations"]
+    assert saved["name"] == "select_base"
+    assert saved["key_pairs"] == [{"left_column": "id", "right_column": "id"}]
+    assert saved["field_refs"] == [{key: val for key, val in ref.items() if key != "predicate"} for ref in op["field_refs"]]

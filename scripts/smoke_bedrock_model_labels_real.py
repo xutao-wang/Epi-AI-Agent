@@ -26,7 +26,7 @@ from utils.bedrock import resolve_bedrock_settings
 from utils.env_loader import load_app_environment
 
 
-def main() -> int:
+def main(*, expected_ids=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifact-dir', type=Path, required=True)
     parser.add_argument('--study-root', type=Path, required=True)
@@ -106,6 +106,16 @@ def main() -> int:
             page.goto(base, wait_until='networkidle')
             selector = page.get_by_label('Model', exact=True)
             selector.wait_for()
+            if expected_ids is not None:
+                actual = [m["id"] for m in bedrock]
+                assert len(actual) == len(expected_ids) and set(actual) == set(expected_ids), actual
+                rendered = selector.locator('optgroup[label="Amazon Bedrock"] option').evaluate_all(
+                    "options => options.map(item => item.value)")
+                assert sorted(rendered) == sorted(expected_ids), rendered
+                assert all("gemma-4-31b" not in m["id"].lower() for m in options["models"])
+                for mid in expected_ids:
+                    selector.select_option(mid)
+                    assert selector.input_value() == mid
             for model in bedrock:
                 label = model['label']
                 assert label.strip() and ' · ' not in label, model
@@ -114,7 +124,7 @@ def main() -> int:
                     '(options, id) => options.filter(option => option.value === id).map(option => option.textContent)',
                     model['id'],
                 ) == [label]
-            chosen = next((model for model in bedrock if model['id'] == 'bedrock:openai.gpt-5.6-terra'), bedrock[0])
+            chosen = next((model for model in bedrock if model['id'] == 'bedrock:openai.gpt-6.1-terra'), bedrock[0])
             selector.select_option(chosen['id'])
             assert selector.input_value() == chosen['id']
             response = requests.post(base + '/api/threads', json={'model_name': chosen['id']}, timeout=20)

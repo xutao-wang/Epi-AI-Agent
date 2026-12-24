@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from typing import Any, get_args
 
@@ -18,6 +19,8 @@ from epi_agent.protocol import (
 _PYDANTIC_ERROR_TYPES = frozenset(get_args(ErrorType))
 _SAFE_FIELD_SCHEMA_KEYS = frozenset(
     {
+        "const",
+        "enum",
         "exclusiveMaximum",
         "exclusiveMinimum",
         "maxItems",
@@ -70,15 +73,33 @@ def _safe_error_location(
     return safe_location or ["<arguments>"], _resolve_schema_node(schema, node)
 
 
-def _safe_expected_schema(
-    root: dict[str, Any], field_schema: dict[str, Any]
+def _safe_field_constraints(
+    root: dict[str, Any], node: dict[str, Any]
 ) -> dict[str, Any]:
-    node = _resolve_schema_node(root, field_schema)
-    expected = {
-        key: value
-        for key, value in node.items()
-        if key in _SAFE_FIELD_SCHEMA_KEYS
-    }
+    expected = {k: v for k, v in node.items() if k in _SAFE_FIELD_SCHEMA_KEYS}
+    # Pydantic wraps optional choices in anyOf. Only list choices if every
+    # branch has a finite set of values, including explicit null.
+    choices = []
+    for branch in node.get("anyOf", ()):
+        option = _resolve_schema_node(root, branch)
+        if "enum" in option:
+            choices.extend(option["enum"])
+        elif "const" in option:
+            choices.append(option["const"])
+        elif option.get("type") == "null":
+            choices.append(None)
+        else:
+            return expected
+    if choices:
+        expected["enum"] = choices
+    return expected
+
+
+def _safe_expected_schema(
+    root: dict[str, Any], node: dict[str, Any]
+) -> dict[str, Any]:
+    """Summarize the field already resolved by _safe_error_location."""
+    expected = _safe_field_constraints(root, node)
 
     properties = node.get("properties")
     if isinstance(properties, dict):
@@ -87,11 +108,7 @@ def _safe_expected_schema(
             if not isinstance(name, str) or not isinstance(property_schema, dict):
                 continue
             resolved = _resolve_schema_node(root, property_schema)
-            property_expected = {
-                key: value
-                for key, value in resolved.items()
-                if key in _SAFE_FIELD_SCHEMA_KEYS
-            }
+            property_expected = _safe_field_constraints(root, resolved)
             if property_expected:
                 declared_properties[name] = property_expected
         if declared_properties:
@@ -111,6 +128,18 @@ def _safe_expected_schema(
         expected["additionalProperties"] = node["additionalProperties"]
 
     return expected
+
+
+def json_syntax_diagnostic(raw: str) -> dict[str, Any]:
+    """Report parser coordinates only. Never pass decoded data to a tool."""
+    try:
+        json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return {"json_syntax": {"line": exc.lineno, "column": exc.colno, "reason": exc.msg}}
+    except (ValueError, RecursionError):
+        # Parser limits have no reliable location.
+        pass
+    return {}
 
 
 class ToolRegistry:
@@ -143,8 +172,8 @@ class ToolRegistry:
             issues = []
             for item in error.errors(
                 include_url=True,
-                include_context=True,
-                include_input=False,
+                include_context=False,
+                include_input=True,
             )[:50]:
                 location = list(item.get("loc") or [])
                 safe_location, field_schema = _safe_error_location(
@@ -163,12 +192,18 @@ class ToolRegistry:
                     "msg": "Input does not match the tool schema.",
                     "type": safe_type,
                 }
-                if safe_type != "validation_error" and isinstance(
-                    field_schema, dict
-                ):
+                if safe_type != "validation_error":
                     expected = _safe_expected_schema(schema, field_schema)
                     if expected:
                         issue["expected"] = expected
+                    kind = expected.get("type")
+                    raw = item.get("input")
+                    if kind in ("object", "array") and isinstance(raw, str):
+                        issue["repair"] = (
+                            f"Supply a JSON {kind} directly. Remove the outer string "
+                            "quotes and fix any syntax error inside the field."
+                        )
+                        issue.update(json_syntax_diagnostic(raw))
                 issues.append(issue)
             raise ToolExecutionError(
                 "INVALID_ARGUMENTS",

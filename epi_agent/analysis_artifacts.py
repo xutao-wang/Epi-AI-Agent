@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from epi_agent.artifacts import ArtifactStatus
+from epi_agent.investigator import reviewed_results, revision_input_matches
 from epi_agent.protocol import ArtifactRef, ArtifactStore, ToolContext
 
 
@@ -78,26 +79,13 @@ class AnalysisRun(BaseModel):
 
 
 def analysis_revision(
-    context: ToolContext,
+    context: ToolContext, *, input_dataset: ArtifactIdentity | None = None,
 ) -> tuple[ArtifactRef | None, str | None]:
-    if not context.analysis_review_feedback_history:
-        return None, None
-    entry = dict(context.analysis_review_feedback_history[-1])
-    if (
-        entry.get("action") != "revise"
-        or entry.get("replacement_analysis_run") is not None
-    ):
-        return None, None
-    try:
-        reference = ArtifactRef(
-            id=str(entry["analysis_run_id"]),
-            kind="analysis_run",
-            version=int(entry["analysis_run_version"]),
-        )
-    except (KeyError, TypeError, ValueError):
-        return None, None
-    feedback = str(entry.get("feedback") or "").strip()
-    return (reference, feedback) if feedback else (None, None)
+    source = input_dataset.model_dump(mode="json") if input_dataset is not None else None
+    for run, event in reviewed_results(context):
+        if revision_input_matches(context, run, source):
+            return ArtifactRef(id=run.id, kind=run.kind, version=run.version), event["text"]
+    return None, None
 
 
 def save_analysis_run(

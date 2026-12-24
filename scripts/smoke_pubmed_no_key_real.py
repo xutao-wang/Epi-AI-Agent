@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts import smoke_bedrock_provider_real as runner
 
-TERRA = 'bedrock:openai.gpt-5.6-terra'
+TERRA = 'bedrock:openai.gpt-6.1-terra'
 PMID = '19304878'
 QUERY = PMID + '[PMID]'
 CONTACT = 'xw488@njms.rutgers.edu'
@@ -95,7 +95,7 @@ def browser_flow(args, evidence, base_url, deadline):
                 if state['run']['state'] in {'done', 'error', 'timeout', 'cancelled', 'interrupted'} and not cost.get('pending_calls'):
                     break
                 time.sleep(runner.remaining(deadline, 0.25))
-            runner.assert_completed_state(state, TERRA, marker, expected_target='us.openai.gpt-5.6-terra')
+            runner.assert_completed_state(state, TERRA, marker, expected_target='us.openai.gpt-6.1-terra')
             runtime = evidence.directory / 'runtime'
             delivered = {}
             with sqlite3.connect(runtime / 'agent_memory_fastapi.db') as connection:

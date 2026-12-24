@@ -133,13 +133,17 @@ def test_missing_arguments_can_be_repaired_without_changing_code(analysis):
     assert run.content["dataset"] == {"id": "measurements", "kind": "subset", "version": 1}
 
 
-def test_changing_code_does_not_reset_repeated_metadata_failure(analysis):
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_changing_code_does_not_reset_repeated_metadata_failure(analysis, duplicate):
     _, context, _, complete = analysis
     state = {"artifacts": context.artifact_store.snapshot()}
     partial = {k: v for k, v in complete.items() if k not in DATASET_FIELDS[:3]}
     invoke(analysis, state, partial, "partial")
+    if duplicate:
+        invoke(analysis, state, partial, "duplicate")
+        assert not _tool_failure_recovery_required(state["failure_signatures"])
     invoke(analysis, state, {**partial, "code": "print(dataset.value.sum())"}, "wrong-repair")
-    assert len(state["failure_signatures"]) == 2
+    assert len(state["failure_signatures"]) == (3 if duplicate else 2)
     assert _tool_failure_recovery_required(state["failure_signatures"])
     assert json.loads(state["failure_signatures"][-1])["arguments"]["code"] == "print(dataset.value.sum())"
 

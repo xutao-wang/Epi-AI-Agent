@@ -54,6 +54,7 @@ async function awaitingApproval(analysis = false) {
   }
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.endsWith("/readiness")) return Promise.resolve(json({ status: "ready", release_id: "test" }));
     if (url.endsWith("/runtime/options")) return Promise.resolve(json(options));
     if (url.endsWith("/threads")) return Promise.resolve(json({ thread_id: "thread-1" }));
     if (url.endsWith("/messages")) return Promise.resolve(json(waiting));
@@ -119,10 +120,14 @@ describe("native approval acknowledgement", () => {
     { thread_id: "thread-1", interrupt_id: "other-review", run_state: "running" },
     { thread_id: "thread-1", interrupt_id: "review-1", run_state: "done" },
   ])("keeps the current review when the receipt does not identify accepted work: %j", async (invalid) => {
-    const { receipt } = await awaitingApproval();
+    const { receipt, nextState, waiting } = await awaitingApproval();
     await act(async () => receipt.resolve(json(invalid, 202)));
-    expect(await screen.findByText(/review response did not match/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(screen.getByText(/Checking your review/)).toBeVisible();
+    await act(async () => nextState.resolve(json(waiting)));
+    expect(await screen.findByText(/still pending/)).toBeVisible();
     const adult = screen.getByRole("radio", { name: "Adults" });
+    expect(adult).toBeChecked();
     expect(adult).toBeEnabled();
     fireEvent.click(adult);
     expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();

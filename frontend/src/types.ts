@@ -490,6 +490,7 @@ export interface ConversationCost {
 
 export interface ApiThreadState {
   thread_id: string;
+  review_submission_pending?: boolean;
   run: RunStatus;
   conversation: ConversationMessage[];
   activity_runs: ActivityRun[];

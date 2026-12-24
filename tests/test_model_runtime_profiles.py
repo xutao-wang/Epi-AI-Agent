@@ -18,9 +18,8 @@ from utils.model_runtime_profiles import (
     ("model_id", "mode", "effort", "label"),
     [
         ("gpt-5.4", None, None, "gpt-5.4 (Standard)"),
-        ("gpt-5.6-luna", None, "low", "gpt-5.6-luna (Low)"),
-        ("gpt-5.6-terra", None, "medium", "gpt-5.6-terra (Medium)"),
-        ("gpt-5.6-sol", None, "medium", "gpt-5.6-sol (Medium)"),
+        ("gpt-6.1-terra", None, "medium", "gpt-6.1-terra (Medium)"),
+        ("gpt-6.1-sol", None, "medium", "gpt-6.1-sol (Medium)"),
         ("claude-opus-5", "adaptive", "medium", "Claude Opus 5 (Medium)"),
         ("claude-sonnet-5", "adaptive", "medium", "Claude Sonnet 5 (Medium)"),
         ("claude-haiku-4-5", None, None, "Claude Haiku 4.5 (Standard)"),
@@ -32,7 +31,7 @@ def test_every_builtin_declares_consumed_reasoning_and_label(
     effort: str | None,
     label: str,
 ) -> None:
-    assert len(MODEL_RUNTIME_PROFILES) == 7
+    assert len(MODEL_RUNTIME_PROFILES) == 6
     profile = model_runtime_profile(model_id)
     assert getattr(profile.reasoning, "mode", None) == mode
     assert getattr(profile.reasoning, "effort", None) == effort
@@ -42,8 +41,8 @@ def test_every_builtin_declares_consumed_reasoning_and_label(
 
 
 def test_openai_rejects_anthropic_reasoning_mode() -> None:
-    profile = model_runtime_profile("gpt-5.6-terra")
-    with pytest.raises(ValueError, match="gpt-5.6-terra.*mode"):
+    profile = model_runtime_profile("gpt-6.1-terra")
+    with pytest.raises(ValueError, match="gpt-6.1-terra.*mode"):
         replace(
             profile,
             reasoning=ReasoningConfig(mode="adaptive", effort="medium"),
@@ -56,7 +55,7 @@ def test_reasoning_config_rejects_unknown_effort_at_runtime() -> None:
 
 
 def test_compatible_provider_rejects_reasoning() -> None:
-    profile = model_runtime_profile("gpt-5.6-terra")
+    profile = model_runtime_profile("gpt-6.1-terra")
     with pytest.raises(ValueError, match="reasoning.*openai_compatible"):
         replace(profile, provider="openai_compatible")
 
@@ -98,18 +97,18 @@ def test_bedrock_display_label_omits_runtime_annotations(
     reasoning: ReasoningConfig | None,
 ) -> None:
     profile = replace(
-        model_runtime_profile("gpt-5.6-terra"),
+        model_runtime_profile("gpt-6.1-terra"),
         provider=PROVIDER_BEDROCK,
-        model_id="bedrock:openai.gpt-5.6-terra",
-        remote_model_id="us.openai.gpt-5.6-terra",
+        model_id="bedrock:openai.gpt-6.1-terra",
+        remote_model_id="us.openai.gpt-6.1-terra",
         base_label=registered_label,
         reasoning=reasoning,
     )
 
     assert profile.label == display_label
     assert profile.descriptor()["label"] == display_label
-    assert profile.descriptor()["id"] == "bedrock:openai.gpt-5.6-terra"
-    assert profile.served_model_id == "us.openai.gpt-5.6-terra"
+    assert profile.descriptor()["id"] == "bedrock:openai.gpt-6.1-terra"
+    assert profile.served_model_id == "us.openai.gpt-6.1-terra"
     assert profile.reasoning == reasoning
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -21,14 +22,16 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import RunnableConfig, interrupt
 
+from epi_agent import open_weight_tools
 from epi_agent.activity import ActivitySink, NULL_ACTIVITY_SINK, notify_activity
 from epi_agent.artifacts import StateArtifactStore, is_plan_review_revision_reference
+from epi_agent.investigator import investigator_context
 from epi_agent.metadata_evidence import uses_assessed_clarification
 from epi_agent.model_responses import (
     ModelResponseProtocolError,
     observe_model_response,
 )
-from epi_agent.plan_revisions import _clarification_revision_requests, dataset_feedback_for_turn
+from epi_agent.plan_revisions import dataset_feedback_for_turn, open_investigator_turn
 from epi_agent.protocol import (
     ArtifactRef,
     ToolContext,
@@ -36,16 +39,18 @@ from epi_agent.protocol import (
     ToolResult,
     serialize_tool_result,
 )
-from epi_agent.registry import ToolRegistry
+from epi_agent.registry import ToolRegistry, json_syntax_diagnostic
 from epi_agent.tool_tracking import ToolTracking, record_unexecuted
 from epi_agent.studies import StudyRegistry
 from epi_agent.tool_call_protocol import (
+    REPEATED_TOOL_CALL_REJECTED_CODE,
+    TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE,
     TOOL_ARGUMENT_REPAIR_REQUIRED_CODE,
     aborted_tool_messages,
     error_tool_message,
     internal_tool_error,
+    pending_argument_repair,
     sanitize_tool_error_history,
-    tool_error_content as _tool_error_content,
 )
 from graph.conversation_schema import ReviewDecisionFields
 from graph.conversation_events import (
@@ -67,8 +72,7 @@ from utils.runtime_defaults import DEFAULT_EPI_AGENT_MAX_ITERATIONS
 
 
 _REPEATED_FAILURE_LIMIT = 2
-_REPEATED_TOOL_CALL_REJECTED_CODE = "REPEATED_TOOL_CALL_REJECTED"
-_TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE = "TOOL_ARGUMENT_REPAIR_EXHAUSTED"
+_DUPLICATE_REJECTION_LIMIT = 2
 _SQL_REPAIR_ERROR_CODE = "SQL_REPAIR_REQUIRED"
 _SQL_REPAIR_EXHAUSTED_CODE = "SQL_REPAIR_BUDGET_EXHAUSTED"
 _SQL_REPAIR_TOOL_NAME = "dbrag-validate_and_extract"
@@ -80,6 +84,10 @@ _PYTHON_POLICY_REPAIR_LIMIT = 1
 _PYTHON_DEPENDENCY_MISSING_CODE = "DEPENDENCY_NOT_AVAILABLE"
 _PYTHON_DEPENDENCY_EXHAUSTED_CODE = "DEPENDENCY_REPAIR_EXHAUSTED"
 _PYTHON_DEPENDENCY_REPAIR_LIMIT = 1
+_PYTHON_DEPENDENCY_CODES = {_PYTHON_DEPENDENCY_MISSING_CODE, _PYTHON_DEPENDENCY_EXHAUSTED_CODE}
+_PYTHON_REPAIR_CODES = _PYTHON_DEPENDENCY_CODES | {
+    _PYTHON_POLICY_BLOCKED_CODE, _PYTHON_POLICY_EXHAUSTED_CODE,
+}
 _LOGGER = logging.getLogger(__name__)
 _DATASET_ARTIFACT_KINDS = {
     "analysis_dataset",
@@ -93,7 +101,6 @@ _TOOL_FAILURE_RECOVERY_INSTRUCTION = (
     "Do not repeat the failed call unchanged."
 )
 _TOOL_FAILURE_FINAL_INSTRUCTION = (
-    "The unchanged failed call was rejected and was not executed again. "
     "Do not call any tool. Provide the best supported answer from existing "
     "evidence, clearly state what could not be completed, and do not invent "
     "unavailable results."
@@ -178,8 +185,11 @@ def _failure_signature(
     arguments: dict[str, Any],
     *,
     repair_fields: list[str] | None = None,
+    previous_error_code: str | None = None,
 ) -> str:
     record: dict[str, Any] = {"arguments": arguments, "code": code, "tool": name}
+    if previous_error_code:
+        record["previous_error_code"] = previous_error_code
     if (
         isinstance(repair_fields, list)
         and repair_fields
@@ -201,107 +211,48 @@ def _failure_record(signature: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _failure_count(signatures: list[str], tool: str, code: str) -> int:
+    return sum(
+        record.get("tool") == tool and record.get("code") == code
+        for record in map(_failure_record, signatures)
+    )
+
+
 def _sql_repair_attempts(signatures: list[str]) -> int:
-    return len(_sql_repair_failure_signatures(signatures))
-
-
-def _sql_repair_failure_signatures(signatures: list[str]) -> list[str]:
-    matching: list[str] = []
-    for signature in signatures:
-        record = _failure_record(signature)
-        if (
-            record.get("code") == _SQL_REPAIR_ERROR_CODE
-            and record.get("tool") == _SQL_REPAIR_TOOL_NAME
-        ):
-            matching.append(signature)
-    return matching
+    return _failure_count(signatures, _SQL_REPAIR_TOOL_NAME, _SQL_REPAIR_ERROR_CODE)
 
 
 def _sql_repair_budget_exhausted(signatures: list[str]) -> bool:
     return _sql_repair_attempts(signatures) >= _SQL_REPAIR_CANDIDATE_LIMIT
 
 
-def _python_policy_failure_signatures(signatures: list[str]) -> list[str]:
-    matching: list[str] = []
-    for signature in signatures:
-        record = _failure_record(signature)
-        if (
-            record.get("tool") == _PYTHON_TOOL_NAME
-            and record.get("code")
-            in {_PYTHON_POLICY_BLOCKED_CODE, _PYTHON_POLICY_EXHAUSTED_CODE}
-        ):
-            matching.append(signature)
-    return matching
-
-
-def _python_policy_repair_attempts(signatures: list[str]) -> int:
-    return sum(
-        _failure_record(signature).get("code") == _PYTHON_POLICY_BLOCKED_CODE
-        for signature in _python_policy_failure_signatures(signatures)
-    )
-
-
 def _python_policy_repair_exhausted(signatures: list[str]) -> bool:
-    return any(
-        _failure_record(signature).get("code") == _PYTHON_POLICY_EXHAUSTED_CODE
-        for signature in _python_policy_failure_signatures(signatures)
-    )
-
-
-def _python_dependency_failure_signatures(
-    signatures: list[str],
-) -> list[str]:
-    matching: list[str] = []
-    for signature in signatures:
-        record = _failure_record(signature)
-        if (
-            record.get("tool") == _PYTHON_TOOL_NAME
-            and record.get("code")
-            in {
-                _PYTHON_DEPENDENCY_MISSING_CODE,
-                _PYTHON_DEPENDENCY_EXHAUSTED_CODE,
-            }
-        ):
-            matching.append(signature)
-    return matching
-
-
-def _python_dependency_repair_attempts(signatures: list[str]) -> int:
-    return sum(
-        _failure_record(signature).get("code")
-        == _PYTHON_DEPENDENCY_MISSING_CODE
-        for signature in _python_dependency_failure_signatures(signatures)
-    )
+    return _failure_count(signatures, _PYTHON_TOOL_NAME, _PYTHON_POLICY_EXHAUSTED_CODE) > 0
 
 
 def _python_dependency_repair_exhausted(signatures: list[str]) -> bool:
-    return any(
-        _failure_record(signature).get("code")
-        == _PYTHON_DEPENDENCY_EXHAUSTED_CODE
-        for signature in _python_dependency_failure_signatures(signatures)
-    )
+    return _failure_count(signatures, _PYTHON_TOOL_NAME, _PYTHON_DEPENDENCY_EXHAUSTED_CODE) > 0
 
 
-def _python_unavailable(signatures: list[str]) -> bool:
-    return _python_policy_repair_exhausted(
-        signatures
-    ) or _python_dependency_repair_exhausted(signatures)
-
-
-def _python_turn_failure_signatures(signatures: list[str]) -> list[str]:
-    matching = set(_python_policy_failure_signatures(signatures))
-    matching.update(_python_dependency_failure_signatures(signatures))
-    return [signature for signature in signatures if signature in matching]
-
-
-def _persistent_failure_signatures(signatures: list[str]) -> list[str]:
-    sql_signatures = set(_sql_repair_failure_signatures(signatures))
-    python_signatures = set(_python_turn_failure_signatures(signatures))
-    return [
-        signature
-        for signature in signatures
-        if signature in sql_signatures or signature in python_signatures
-    ]
+def _persistent_failure_signatures(
+    signatures: list[str], *, successful_tool: str, pending_arguments: bool,
+) -> list[str]:
+    """Keep independent repair budgets and their original order across successes."""
+    kept = []
+    for signature in signatures:
+        record = _failure_record(signature)
+        tool, code = record.get("tool"), record.get("code")
+        if code == REPEATED_TOOL_CALL_REJECTED_CODE:
+            kept.append(signature)
+        elif code == "INVALID_ARGUMENTS" and pending_arguments:
+            kept.append(signature)
+        elif tool == _SQL_REPAIR_TOOL_NAME and code == _SQL_REPAIR_ERROR_CODE:
+            if successful_tool != tool:
+                kept.append(signature)
+        elif tool == _PYTHON_TOOL_NAME and code in _PYTHON_REPAIR_CODES:
+            if successful_tool != tool or code not in _PYTHON_DEPENDENCY_CODES:
+                kept.append(signature)
+    return kept
 
 
 def _python_policy_exhausted_error(
@@ -380,34 +331,30 @@ def _failure_repair_key(signature: str) -> str:
 
 
 def _repeated_failure(signatures: list[str]) -> bool:
-    if signatures:
-        latest = _failure_record(signatures[-1])
-        if latest.get("code") == "INVALID_ARGUMENTS" or (
-            latest.get("code") == _SQL_REPAIR_ERROR_CODE
-            and latest.get("tool") == _SQL_REPAIR_TOOL_NAME
-        ) or (
-            latest.get("tool") == _PYTHON_TOOL_NAME
-            and latest.get("code")
-            in {
-                _PYTHON_POLICY_BLOCKED_CODE,
-                _PYTHON_POLICY_EXHAUSTED_CODE,
-                _PYTHON_DEPENDENCY_MISSING_CODE,
-                _PYTHON_DEPENDENCY_EXHAUSTED_CODE,
-            }
-        ):
-            return False
-    return len(signatures) >= _REPEATED_FAILURE_LIMIT and all(
-        _failure_repair_key(item) == _failure_repair_key(signatures[-1])
-        for item in signatures[-_REPEATED_FAILURE_LIMIT:]
-    )
+    if len(signatures) < _REPEATED_FAILURE_LIMIT:
+        return False
+    latest = _failure_record(signatures[-1])
+    tool, code = latest.get("tool"), latest.get("code")
+    if (
+        code == "INVALID_ARGUMENTS"
+        or (tool == _SQL_REPAIR_TOOL_NAME and code == _SQL_REPAIR_ERROR_CODE)
+        or (tool == _PYTHON_TOOL_NAME and code in _PYTHON_REPAIR_CODES)
+    ):
+        return False
+    key = _failure_repair_key(signatures[-1])
+    return all(_failure_repair_key(item) == key for item in signatures[-_REPEATED_FAILURE_LIMIT:-1])
 
 
 def _tool_failure_recovery_required(signatures: list[str]) -> bool:
-    return any(
-        _failure_record(signature).get("code")
-        == _REPEATED_TOOL_CALL_REJECTED_CODE
-        for signature in signatures
-    ) or _repeated_failure(signatures)
+    # Blocked calls neither reset nor count toward consecutive equivalent failures.
+    failures = [
+        signature for signature in signatures
+        if _failure_record(signature).get("code") != REPEATED_TOOL_CALL_REJECTED_CODE
+    ]
+    return (
+        len(signatures) - len(failures) >= _DUPLICATE_REJECTION_LIMIT
+        or _repeated_failure(failures)
+    )
 
 
 def _canonical_tool_arguments(arguments: dict[str, Any]) -> str:
@@ -436,13 +383,7 @@ def _matching_failed_call(
             continue
         if (
             name == _PYTHON_TOOL_NAME
-            and record.get("code")
-            in {
-                _PYTHON_POLICY_BLOCKED_CODE,
-                _PYTHON_POLICY_EXHAUSTED_CODE,
-                _PYTHON_DEPENDENCY_MISSING_CODE,
-                _PYTHON_DEPENDENCY_EXHAUSTED_CODE,
-            }
+            and record.get("code") in _PYTHON_REPAIR_CODES
             and isinstance(arguments.get("code"), str)
             and recorded_arguments.get("code") == arguments["code"]
         ):
@@ -512,6 +453,7 @@ def _invalid_tool_call_feedback(answer: AIMessage) -> SystemMessage:
         invalid_calls.append(
             {
                 "arguments": arguments[:2_000],
+                **json_syntax_diagnostic(arguments),
                 "error": str(
                     call.get("error") or "Malformed tool arguments"
                 )[:1_000],
@@ -621,6 +563,42 @@ def _model_output_error_patch(
     }
 
 
+def _replay_for_model(messages: list[Any], profile: ModelRuntimeProfile) -> list[Any]:
+    """Replay foreign history without provider-bound reasoning or response IDs."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if not isinstance(message, AIMessage):
+            continue
+        metadata = message.response_metadata
+        source = metadata.get("model_provider")
+        model = str(metadata.get("model_name") or metadata.get("model") or "")
+        if source == "bedrock_converse":
+            source = "bedrock"
+        elif source == "openai" and not str(metadata.get("id") or "").startswith("resp_"):
+            # Chat Completions is shared by OpenRouter, compatible endpoints
+            # and Bedrock Kimi. Only Responses IDs identify direct OpenAI.
+            if profile.provider in {PROVIDER_OPENROUTER, PROVIDER_OPENAI_COMPATIBLE}:
+                continue
+            if model == profile.served_model_id:
+                continue
+        if source not in {"openai", "bedrock", "anthropic"}:
+            continue
+        if source == profile.provider and (
+            not model
+            or model == profile.served_model_id
+            or re.fullmatch(re.escape(profile.served_model_id) + r"-\d{4}-?\d{2}-?\d{2}", model)
+        ):
+            continue
+        # Older responses also predate the switch. A prior resp_* ID would
+        # restore the wrong context even if a conversation returned to a model.
+        return [
+            AIMessage(content=str(item.text), tool_calls=item.tool_calls)
+            if isinstance(item, AIMessage) else item
+            for item in messages[:index + 1]
+        ] + messages[index + 1:]
+    return messages
+
+
 def _insert_fresh_context(
     messages: list[Any],
     context: HumanMessage,
@@ -674,12 +652,14 @@ def _prepare_model_request(
     state: dict[str, Any],
     *,
     agent_config: EpiAgentRuntimeConfig,
+    tool_failure_recovery: bool | None = None,
 ) -> (
     dict[str, Any]
     | tuple[int, dict[str, Any], str, list[Any], int]
 ):
     failures = list(state.get("failure_signatures") or [])
-    tool_failure_recovery = _tool_failure_recovery_required(failures)
+    if tool_failure_recovery is None:
+        tool_failure_recovery = _tool_failure_recovery_required(failures)
 
     iteration_count = int(state.get("iteration_count") or 0)
     dependency_warning = _python_dependency_terminal_warning(state)
@@ -706,9 +686,20 @@ def _prepare_model_request(
 
     output_state = dict(state.get("model_output_state") or {})
     phase = str(output_state.get("phase") or "idle")
+    if (
+        phase == "authorized"
+        and output_state.get("served_model_id")
+        and output_state["served_model_id"] != agent_config.model_profile.served_model_id
+    ):
+        # Keep the visible partial answer and cumulative usage. The new
+        # model's technical ceiling applies to its own output only.
+        output_state["chain_output_tokens"] = 0
     events = (state.get("artifacts") or {}).get("conversation_events") or []
+    sql_exhausted = _sql_repair_budget_exhausted(failures)
     state_messages = sanitize_tool_error_history(
         state.get("messages") or [],
+        argument_repair_pending=bool(state.get("tool_argument_repair_attempted")),
+        text_only=tool_failure_recovery or sql_exhausted,
         published_assistant_texts={
             event["text"].strip()
             for event in events
@@ -718,6 +709,7 @@ def _prepare_model_request(
             and isinstance(event.get("text"), str)
         },
     )
+    state_messages = _replay_for_model(state_messages, agent_config.model_profile)
     try:
         context_prompt = agent_config.context_prompt_factory(state).strip()
     except ContextPromptError as error:
@@ -732,11 +724,22 @@ def _prepare_model_request(
             state_messages,
             HumanMessage(content=context_prompt),
         )
+    # The ordinary snapshot precedes the original question on some providers.
+    # Keep later human instructions after that question and the complete tool
+    # exchange. This is request-local and never duplicated in saved history.
+    if instructions := investigator_context(state):
+        state_messages = [*state_messages, HumanMessage(content=instructions)]
     continuation_messages: list[SystemMessage] = []
     if phase in {"automatic", "authorized"}:
         continuation_messages.append(
             SystemMessage(
-                content="Continue the same response from where it stopped."
+                content=(
+                    "The previous tool call was truncated and discarded. No tool was run. "
+                    "Generate one concise, complete tool call from scratch using the exact schema. "
+                    "Do not continue a JSON fragment or repeat fields."
+                    if output_state.get("restart_tool_call")
+                    else "Continue the same response from where it stopped."
+                )
             )
         )
     if tool_failure_recovery:
@@ -752,7 +755,7 @@ def _prepare_model_request(
                 )
             )
         )
-    elif _sql_repair_budget_exhausted(failures):
+    elif sql_exhausted:
         continuation_messages.append(
             SystemMessage(
                 content=json.dumps(
@@ -770,11 +773,7 @@ def _prepare_model_request(
                 )
             )
         )
-    if (
-        _python_policy_repair_exhausted(failures)
-        and not tool_failure_recovery
-        and not _sql_repair_budget_exhausted(failures)
-    ):
+    if not tool_failure_recovery and not sql_exhausted and _python_policy_repair_exhausted(failures):
         continuation_messages.append(
             SystemMessage(
                 content=json.dumps(
@@ -792,11 +791,7 @@ def _prepare_model_request(
                 )
             )
         )
-    if (
-        _python_dependency_repair_exhausted(failures)
-        and not tool_failure_recovery
-        and not _sql_repair_budget_exhausted(failures)
-    ):
+    if not tool_failure_recovery and not sql_exhausted and _python_dependency_repair_exhausted(failures):
         continuation_messages.append(
             SystemMessage(
                 content=json.dumps(
@@ -865,7 +860,8 @@ def _model_tool_schemas(
             in {PROVIDER_OPENAI_COMPATIBLE, PROVIDER_OPENROUTER, "bedrock"}
         ),
     )
-    if not _python_unavailable(list(state.get("failure_signatures") or [])):
+    failures = state.get("failure_signatures") or []
+    if not (_python_policy_repair_exhausted(failures) or _python_dependency_repair_exhausted(failures)):
         return schemas
     return [
         schema
@@ -882,7 +878,10 @@ def _call_model(
     model: Any,
 ) -> dict[str, Any]:
     cancellation_point()
-    prepared = _prepare_model_request(state, agent_config=agent_config)
+    recovery_required = _tool_failure_recovery_required(state.get("failure_signatures") or [])
+    prepared = _prepare_model_request(
+        state, agent_config=agent_config, tool_failure_recovery=recovery_required,
+    )
     if isinstance(prepared, dict):
         return prepared
     iteration_count, output_state, phase, messages, budget = prepared
@@ -891,9 +890,6 @@ def _call_model(
     thread_id = _activity_thread_id(config)
     notify_activity(agent_config.activity_sink, "model_started", thread_id)
     try:
-        recovery_required = _tool_failure_recovery_required(
-            list(state.get("failure_signatures") or [])
-        )
         callable_model = (
             model
             if recovery_required
@@ -918,6 +914,7 @@ def _call_model(
         iteration_count=iteration_count,
         output_state=output_state,
         phase=phase,
+        tool_failure_recovery=recovery_required,
     )
     notify_activity(agent_config.activity_sink, "model_completed", thread_id)
     return patch
@@ -931,7 +928,10 @@ async def _acall_model(
     model: Any,
 ) -> dict[str, Any]:
     cancellation_point()
-    prepared = _prepare_model_request(state, agent_config=agent_config)
+    recovery_required = _tool_failure_recovery_required(state.get("failure_signatures") or [])
+    prepared = _prepare_model_request(
+        state, agent_config=agent_config, tool_failure_recovery=recovery_required,
+    )
     if isinstance(prepared, dict):
         return prepared
     iteration_count, output_state, phase, messages, budget = prepared
@@ -940,9 +940,6 @@ async def _acall_model(
     thread_id = _activity_thread_id(config)
     notify_activity(agent_config.activity_sink, "model_started", thread_id)
     try:
-        recovery_required = _tool_failure_recovery_required(
-            list(state.get("failure_signatures") or [])
-        )
         callable_model = (
             model
             if recovery_required
@@ -967,6 +964,7 @@ async def _acall_model(
         iteration_count=iteration_count,
         output_state=output_state,
         phase=phase,
+        tool_failure_recovery=recovery_required,
     )
     notify_activity(agent_config.activity_sink, "model_completed", thread_id)
     return patch
@@ -1082,13 +1080,13 @@ def _model_answer_patch(
     iteration_count: int,
     output_state: dict[str, Any],
     phase: str,
+    tool_failure_recovery: bool | None = None,
 ) -> dict[str, Any]:
     if not isinstance(answer, AIMessage):
         raise TypeError("The Epi-Agent model must return an AIMessage")
 
-    tool_failure_recovery = _tool_failure_recovery_required(
-        list(state.get("failure_signatures") or [])
-    )
+    if tool_failure_recovery is None:
+        tool_failure_recovery = _tool_failure_recovery_required(state.get("failure_signatures") or [])
 
     try:
         output_state, observation = _record_model_observation(
@@ -1098,6 +1096,7 @@ def _model_answer_patch(
             provider=agent_config.model_profile.provider,
             served_model_id=agent_config.model_profile.served_model_id,
         )
+        output_state["open_weight_tool_format"] = open_weight_tools.enabled(agent_config.model_profile)
     except ModelResponseProtocolError as exc:
         return _model_output_error_patch(
             output_state,
@@ -1147,7 +1146,20 @@ def _model_answer_patch(
             )
             if str(value)
         ]
-        chain_response_ids.append(observation.response_id)
+        # Kimi can return a parsed tool ID with unfinished arguments at the
+        # token limit. Never replay or execute that partial batch. Preserve
+        # token accounting and the normal continuation/approval limits.
+        restart = (
+            open_weight_tools.enabled(agent_config.model_profile)
+            and agent_config.model_profile.bedrock_base_model_id == open_weight_tools.KIMI
+            and bool(answer.tool_calls or answer.invalid_tool_calls)
+        )
+        output_state.pop("restart_tool_call", None)
+        if restart:
+            output_state["restart_tool_call"] = True
+            chain_response_ids.clear()
+        else:
+            chain_response_ids.append(observation.response_id)
         output_state["chain_response_ids"] = chain_response_ids
         output_state["chain_output_tokens"] = int(
             output_state.get("chain_output_tokens") or 0
@@ -1180,7 +1192,7 @@ def _model_answer_patch(
                     output_state.get("continuation_count") or 0
                 ) + 1
                 return {
-                    "messages": [answer],
+                    "messages": [] if restart else [answer],
                     "iteration_count": iteration_count + 1,
                     "completion_blocked": True,
                     "final_response": None,
@@ -1199,7 +1211,7 @@ def _model_answer_patch(
                 output_state.get("continuation_count") or 0
             ) + 1
         return {
-            "messages": [answer],
+            "messages": [] if restart else [answer],
             "iteration_count": iteration_count + 1,
             "completion_blocked": True,
             "final_response": None,
@@ -1222,12 +1234,13 @@ def _model_answer_patch(
             "model_output_state": output_state,
         }
 
+    output_state.pop("restart_tool_call", None)
     if answer.invalid_tool_calls:
         if state.get("tool_argument_repair_attempted"):
             return {
                 **_terminal_model_patch(
                     _terminal_error(
-                        _TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE,
+                        TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE,
                         (
                             "The model produced malformed tool arguments "
                             "after its one repair attempt."
@@ -1532,15 +1545,7 @@ def _batch_error_messages(
         )
     )
     return (
-        [
-            ToolMessage(
-                content=_tool_error_content(error),
-                tool_call_id=call["id"],
-                name=call["name"],
-                status="error",
-            )
-            for call in calls
-        ],
+        [error_tool_message(call, error) for call in calls],
         json.dumps(
             {
                 "code": error.code,
@@ -1568,13 +1573,15 @@ def _execute_tools(
     failures = list(state.get("failure_signatures") or [])
     failures_before_batch = list(failures)
     batch_failures: list[str] = []
-    batch_execution_failures: list[str] = []
     repair_attempted_before_batch = bool(
         state.get("tool_argument_repair_attempted")
     )
-    tool_argument_repair_attempted = repair_attempted_before_batch
+    # A different tool can supply evidence, but cannot clear a pending retry.
+    repair_tools = set()
+    if repair_attempted_before_batch:
+        _, repair_tools = pending_argument_repair(state["messages"])
     invalid_arguments_seen = False
-    known_tool_call_seen = False
+    repair_submitted = False
     feedback_history = [
         dict(entry)
         for entry in list(
@@ -1623,16 +1630,25 @@ def _execute_tools(
     tool_state_patch: dict[str, Any] = {}
     for call_index, call in enumerate(calls):
         cancellation_point()
+        argument_error = None
         try:
-            capabilities = agent_config.registry.spec(call["name"]).evidence_capabilities
-        except ToolExecutionError:
-            capabilities = ()
+            spec = agent_config.registry.spec(call["name"])
+        except ToolExecutionError as exc:
+            argument_error = exc
+            spec = None
+        if spec is not None and open_weight_tools.enabled_for_call(
+            agent_config.model_profile, state.get("model_output_state") or {},
+        ):
+            try:
+                call = {**call, "args": open_weight_tools.normalize(call["args"], spec.args_model)}
+            except ToolExecutionError as exc:
+                argument_error = exc
         tracking = ToolTracking(agent_config.activity_sink, thread_id, call, artifact_store)
         name = call["name"]
         arguments = call["args"]
         activity_started = False
         previous = _matching_failed_call(
-            [*failures_before_batch, *batch_execution_failures],
+            [*failures_before_batch, *batch_failures],
             name,
             arguments,
         )
@@ -1666,22 +1682,41 @@ def _execute_tools(
             tracking.finish("rejected", error=error)
             continue
         if previous is not None:
-            error = ToolExecutionError(
-                _REPEATED_TOOL_CALL_REJECTED_CODE,
-                "This unchanged tool call already failed and was not executed again.",
-                recoverable=False,
-                details={
-                    "previous_error_code": str(
-                        previous.get("code") or "TOOL_EXECUTION_FAILED"
-                    ),
-                    "instruction": _TOOL_FAILURE_FINAL_INSTRUCTION,
-                },
+            previous_code = str(
+                previous.get("previous_error_code") or previous.get("code") or "TOOL_EXECUTION_FAILED"
             )
-            messages.append(error_tool_message(call, error))
-            signature = _failure_signature(error.code, name, arguments)
+            signature = _failure_signature(
+                REPEATED_TOOL_CALL_REJECTED_CODE, name, arguments, previous_error_code=previous_code,
+            )
             failures.append(signature)
             batch_failures.append(signature)
+            recoverable = not _tool_failure_recovery_required(failures)
+            details = {"executed": False, "previous_error_code": previous_code}
+            if recoverable:
+                details["instruction"] = (
+                    _TOOL_FAILURE_RECOVERY_INSTRUCTION
+                    + " Another unchanged failed call will end tool use for this request."
+                )
+            error = ToolExecutionError(
+                REPEATED_TOOL_CALL_REJECTED_CODE,
+                "This unchanged tool call already failed and was not executed again.",
+                recoverable=recoverable,
+                details=details,
+            )
+            messages.append(error_tool_message(call, error))
             tracking.finish("rejected", error=error)
+            if not recoverable:
+                remaining = calls[call_index + 1 :]
+                skipped = ToolExecutionError(
+                    "TOOL_CALL_SKIPPED", "Tool use ended before this call could run.",
+                    recoverable=False, details={"executed": False},
+                )
+                messages.extend(error_tool_message(item, skipped) for item in remaining)
+                record_unexecuted(
+                    agent_config.activity_sink, thread_id, remaining, artifact_store,
+                    status="skipped", error=skipped,
+                )
+                break
             continue
         if (
             name == _SQL_REPAIR_TOOL_NAME
@@ -1709,14 +1744,15 @@ def _execute_tools(
             break
         dependency_retry = (
             name == _PYTHON_TOOL_NAME
-            and _python_dependency_repair_attempts(failures)
+            and _failure_count(failures, name, _PYTHON_DEPENDENCY_MISSING_CODE)
             >= _PYTHON_DEPENDENCY_REPAIR_LIMIT
-            and not _python_dependency_repair_exhausted(failures)
         )
         try:
             cancellation_point()
-            agent_config.registry.spec(name)
-            known_tool_call_seen = True
+            if argument_error is not None:
+                raise argument_error
+            if not repair_tools or name in repair_tools:
+                repair_submitted = True
             activity_started = True
             notify_activity(
                 agent_config.activity_sink,
@@ -1761,7 +1797,7 @@ def _execute_tools(
             ):
                 details = dict(error.details or {})
                 if (
-                    _python_policy_repair_attempts(failures)
+                    _failure_count(failures, name, _PYTHON_POLICY_BLOCKED_CODE)
                     >= _PYTHON_POLICY_REPAIR_LIMIT
                 ):
                     error = _python_policy_exhausted_error(
@@ -1790,10 +1826,7 @@ def _execute_tools(
                 and error.code == _PYTHON_DEPENDENCY_MISSING_CODE
             ):
                 details = dict(error.details or {})
-                if (
-                    _python_dependency_repair_attempts(failures)
-                    >= _PYTHON_DEPENDENCY_REPAIR_LIMIT
-                ):
+                if dependency_retry:
                     error = _python_dependency_exhausted_error(
                         details=details,
                         executed=True,
@@ -1805,9 +1838,8 @@ def _execute_tools(
                                 "Retry custom Python once with changed code "
                                 "using only installed packages, and only when "
                                 "the alternative is scientifically equivalent. "
-                                "Do not force an unsuitable workaround, silently "
-                                "change the requested method, or make up results. "
-                                "Do not invent results. "
+                                "Do not force an unsuitable workaround or silently "
+                                "change the requested method. Do not invent results. "
                                 "If no valid alternative exists, do not call "
                                 "custom Python again; give a concise package "
                                 "warning with the reason and state that no result "
@@ -1829,7 +1861,7 @@ def _execute_tools(
                 if repair_attempted_before_batch:
                     details["repair_attempts_remaining"] = 0
                     error = ToolExecutionError(
-                        _TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE,
+                        TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE,
                         (
                             "The model produced invalid tool arguments after "
                             "its one repair attempt."
@@ -1855,7 +1887,6 @@ def _execute_tools(
                         recoverable=True,
                         details=details,
                     )
-                    tool_argument_repair_attempted = True
             if (
                 name == _SQL_REPAIR_TOOL_NAME
                 and error.code == _SQL_REPAIR_ERROR_CODE
@@ -1887,8 +1918,6 @@ def _execute_tools(
             )
             failures.append(signature)
             batch_failures.append(signature)
-            if activity_started and error.code != "INVALID_ARGUMENTS":
-                batch_execution_failures.append(signature)
             tracking.finish("error", error=error)
             if not error.recoverable:
                 record_unexecuted(agent_config.activity_sink, thread_id, calls[call_index + 1 :], artifact_store, status="skipped", error=error)
@@ -1937,26 +1966,10 @@ def _execute_tools(
             call["id"],
             name,
         )
-        failures = (
-            [
-                *_python_turn_failure_signatures(failures_before_batch),
-                *batch_failures,
-            ]
-            if name == _SQL_REPAIR_TOOL_NAME
-            else [
-                *_persistent_failure_signatures(failures_before_batch),
-                *batch_failures,
-            ]
-        )
-        if name == _PYTHON_TOOL_NAME:
-            dependency_failures = set(
-                _python_dependency_failure_signatures(failures)
-            )
-            failures = [
-                signature
-                for signature in failures
-                if signature not in dependency_failures
-            ]
+        failures = _persistent_failure_signatures(
+            failures_before_batch, successful_tool=name,
+            pending_arguments=repair_attempted_before_batch and not repair_submitted,
+        ) + batch_failures
         reducer_state = {**state, **tool_state_patch}
         tool_state_patch.update(
             agent_config.tool_success_state_reducer(
@@ -2029,32 +2042,26 @@ def _execute_tools(
             )
         if result.conversation_review_decision is not None:
             conversation_review_decisions.append(result.conversation_review_decision)
-        pending_analysis_references: list[ArtifactRef] = []
-        for reference in result.artifacts:
-            if reference.kind != "analysis_run":
+        # A pending calculation may be an inspection or another component.
+        # Only an approved, explicitly linked output settles the recorded review.
+        for reference in result.output_artifacts:
+            if reference.kind != "analysis_run" or not feedback_history:
                 continue
             try:
                 stored = artifact_store.require(reference)
             except (KeyError, TypeError, ValueError):
                 continue
-            if stored.status == "pending_review":
-                pending_analysis_references.append(reference)
-        if (
-            pending_analysis_references
-            and feedback_history
-            and feedback_history[-1].get("action") == "revise"
-            and feedback_history[-1].get("replacement_analysis_run")
-            is None
-        ):
-            replacement = pending_analysis_references[-1]
-            feedback_history[-1] = {
-                **feedback_history[-1],
-                "replacement_analysis_run": {
-                    "id": replacement.id,
-                    "kind": replacement.kind,
-                    "version": replacement.version,
-                },
-            }
+            parent = stored.provenance.get("revision_of")
+            if stored.status != "active" or not isinstance(parent, dict):
+                continue
+            for index in range(len(feedback_history) - 1, -1, -1):
+                entry = feedback_history[index]
+                if (entry.get("action") == "revise" and entry.get("replacement_analysis_run") is None
+                        and parent == {"kind": "analysis_run", "id": entry.get("analysis_run_id"),
+                                       "version": entry.get("analysis_run_version")}
+                        and entry.get("feedback") == stored.provenance.get("reviewer_feedback")):
+                    feedback_history[index] = {**entry, "replacement_analysis_run": asdict(reference)}
+                    break
         if result.terminal_control is not None:
             terminal_control = {
                 "status": result.terminal_control.status,
@@ -2098,9 +2105,6 @@ def _execute_tools(
             artifact_refs=refs,
         )
 
-    if known_tool_call_seen and not invalid_arguments_seen:
-        tool_argument_repair_attempted = False
-
     patch: dict[str, Any] = {
         "messages": messages,
         "artifact_ids": artifact_ids,
@@ -2109,7 +2113,9 @@ def _execute_tools(
         "artifacts": event_state["artifacts"],
         "meta": event_state["meta"],
         "failure_signatures": failures,
-        "tool_argument_repair_attempted": tool_argument_repair_attempted,
+        "tool_argument_repair_attempted": invalid_arguments_seen or (
+            repair_attempted_before_batch and not repair_submitted
+        ),
         "analysis_review_feedback_history": feedback_history,
         **tool_state_patch,
     }
@@ -2197,7 +2203,13 @@ def _restored_revision_plans(state: dict[str, Any]) -> list[dict[str, Any]]:
         or (turn_hash is not None and turn_hash != request["user_turn_hash"])
     ):
         return []
-    requests = [request, *_clarification_revision_requests(artifacts.get("conversation_events") or [])]
+    requests = [request]
+    for event in open_investigator_turn(artifacts.get("conversation_events") or []):
+        if event["type"] == "clarification_exchange" or (
+            event.get("review_kind") == "analysis_result" and event.get("decision") == "revise"
+        ):
+            requests.append({"event_id": event["event_id"], "user_turn_hash": event["user_turn_hash"],
+                             "text": event.get("answer") or event.get("text")})
     # The revision request is stamped on the first proposal. Later edits and
     # review decisions record the exact predecessor in supersedes.
     proposals = [[] for _ in requests]

@@ -58,6 +58,7 @@ from epi_agent.db_rag.reviews import (
     RequestDatasetPlanReviewTool,
     RequestDatasetReviewTool,
 )
+from epi_agent.investigator import displaced_plan, result_revision_request
 from epi_agent.plan_revisions import follow_up_revision_request, current_dataset_review_feedback
 from epi_agent.protocol import (
     AgentTool,
@@ -1603,9 +1604,12 @@ def _require_plan_study(context: ToolContext, plan: DatasetPlan) -> Any:
         ) from error
 
 
-def _current_nhanes_plan_feedback(context: ToolContext, study: Any) -> StoredArtifact | None:
+def _current_nhanes_plan_feedback(context: ToolContext, study: Any, prior_id: str | None) -> StoredArtifact | None:
     try:
-        feedback = current_dataset_review_feedback(context, strict_unknown_review=nhanes_source_for(study) is not None)
+        feedback = current_dataset_review_feedback(
+            context, strict_unknown_review=nhanes_source_for(study) is not None,
+            study_id=study.study_id, preferred_plan_id=prior_id,
+        )
         if feedback and feedback.content.get("extraction_code_id") and feedback.provenance["study_id"] == study.study_id:
             return feedback
         return None
@@ -1617,14 +1621,17 @@ def _current_nhanes_plan_feedback(context: ToolContext, study: Any) -> StoredArt
         ) from error
 
 
-def _nhanes_draft_follows_review(
-    store: ArtifactStore, draft: StoredArtifact, feedback: StoredArtifact,
+def _nhanes_plan_follows_review(
+    store: ArtifactStore, candidate: StoredArtifact, feedback: StoredArtifact, predecessor: tuple[str, int],
 ) -> bool:
-    approved = {"id": feedback.content["plan_id"], "version": feedback.content["plan_version"], "kind": "dataset_plan"}
+    """Follow draft edits and approved replacements back to the exact pending review."""
+    root = (feedback.content["plan_id"], feedback.content["plan_version"])
     study_id, thread_id = feedback.provenance["study_id"], feedback.provenance["thread_id"]
-    ref = ArtifactRef(id=draft.id, kind="dataset_plan", version=draft.version)
-    status = "draft"
-    while ref.version > approved["version"]:
+    ref = ArtifactRef(id=candidate.id, kind="dataset_plan", version=candidate.version)
+    status = candidate.status
+    if status not in {"draft", "approved"}:
+        return False
+    while ref.version > root[1]:
         try:
             plan = store.require_nhanes_reference(ref)
         except (KeyError, TypeError, ValueError):
@@ -1636,14 +1643,40 @@ def _nhanes_draft_follows_review(
             return False
         if "revision_of" in provenance:
             revision = provenance["revision_of"]
-            return (ref.version == approved["version"] + 1 and "supersedes" not in provenance
-                    and revision == approved and type(revision["version"]) is int)
+            if (not isinstance(revision, dict) or set(revision) != {"id", "version", "kind"}
+                    or "supersedes" in provenance
+                    or revision.get("kind") != "dataset_plan" or type(revision.get("version")) is not int
+                    or revision["version"] != ref.version - 1
+                    or not isinstance(revision["id"], str) or not revision["id"].strip()):
+                return False
+            if candidate.status == "draft":
+                return revision == {"id": predecessor[0], "kind": "dataset_plan", "version": predecessor[1]}
+            ref = ArtifactRef(id=revision["id"], kind="dataset_plan", version=revision["version"])
+            status = "approved"
+            continue
         prior_id = provenance.get("supersedes")
         if not isinstance(prior_id, str) or not prior_id.strip():
             return False
         ref = ArtifactRef(id=prior_id, kind="dataset_plan", version=ref.version - 1)
         status = "superseded"
-    return False
+    return status == "approved" and (ref.id, ref.version) == root
+
+
+def _pending_revision_input(store: ArtifactStore, prior: StoredArtifact) -> dict[str, Any] | None:
+    """Record only an extraction from the exact plan being corrected."""
+    pending = [dataset for dataset in store.list_artifacts(kind="subset")
+               if dataset.status == "pending_review" and dataset.provenance.get("plan_id") == prior.id
+               and dataset.provenance.get("plan_version") == prior.version]
+    if len(pending) > 1:
+        raise ToolExecutionError(
+            "PLAN_REVISION_REVIEW_INVALID",
+            "Several extractions from this plan are pending. Request review of the specific dataset to change.",
+            recoverable=True,
+        )
+    # Approval need not be followed by extraction before another correction.
+    if not pending:
+        return prior.provenance.get("nhanes_revision_predecessor")
+    return {"id": pending[0].id, "version": pending[0].version}
 
 
 def _save_dataset_plan(
@@ -1654,7 +1687,7 @@ def _save_dataset_plan(
     study = _require_plan_study(context, plan)
     source_ids = set(study.data_sources)
     nhanes_source = source_for_plan(study, plan)
-    scoped_feedback = _current_nhanes_plan_feedback(context, study)
+    scoped_feedback = _current_nhanes_plan_feedback(context, study, arguments.get("prior_id"))
     if scoped_feedback and not nhanes_source:
         raise ToolExecutionError(
             "NHANES_PLAN_UNSUPPORTED",
@@ -1717,15 +1750,36 @@ def _save_dataset_plan(
             version=prior_version,
             kind="dataset_plan",
         )
+    if current := displaced_plan(context, plan, prior_id):
+        raise ToolExecutionError(
+            "PLAN_REVISION_OUTDATED",
+            "The investigator already approved a replacement. Continue with the current plan. "
+            f"For a correction, use prior_id={current.id} and prior_version={current.version} "
+            "and submit the new draft for review.",
+            recoverable=True, details={"prior_id": current.id, "prior_version": current.version},
+        )
     scoped_predecessor = None
     if scoped_feedback is not None:
         details = scoped_feedback.content
         scoped_predecessor = (details["plan_id"], details["plan_version"])
+        # Feedback stays bound to the reviewed dataset until its replacement
+        # is accepted. New proposals must build on the latest approved plan.
+        successor = displaced_plan(context, None, details["plan_id"])
+        if successor is not None:
+            if not _nhanes_plan_follows_review(store, successor, scoped_feedback, scoped_predecessor):
+                raise ToolExecutionError(
+                    "PLAN_REVISION_REVIEW_INVALID",
+                    "The replacement plan could not be linked to this dataset review. Request a new review.",
+                    recoverable=True,
+                )
+            scoped_predecessor = (successor.id, successor.version)
         if (prior_id, prior_version) != scoped_predecessor:
-            if not (prior and prior.id == prior_id and _nhanes_draft_follows_review(store, prior, scoped_feedback)):
+            if not (prior and prior.id == prior_id and prior.status == "draft"
+                    and _nhanes_plan_follows_review(store, prior, scoped_feedback, scoped_predecessor)):
                 raise ToolExecutionError(
                     "PLAN_REVISION_PREDECESSOR_REQUIRED",
-                    "Save the revised plan with the exact prior_id and prior_version from dataset review.",
+                    "Save the revised plan with the exact prior_id and prior_version of the current approved plan: "
+                    f"prior_id={scoped_predecessor[0]}, prior_version={scoped_predecessor[1]}.",
                     recoverable=True,
                     details={"prior_id": scoped_predecessor[0], "prior_version": scoped_predecessor[1]},
                 )
@@ -1734,22 +1788,42 @@ def _save_dataset_plan(
             prior.id == prior_id
             and prior.provenance.get("thread_id", context.thread_id) == context.thread_id
         )
-        # Dataset review feedback stays active after a replacement is approved.
+        # Prefer the exact pending dataset when several reviews are open.
         feedback = scoped_feedback if (prior_id, prior_version) == scoped_predecessor else None
         request = (
             follow_up_revision_request(context, prior) if predecessor_in_thread and feedback is None else None
         )
         if feedback is None and predecessor_in_thread and request is None:
             feedback = current_dataset_review_feedback(context, prior)
+        analysis_ref = None
+        if predecessor_in_thread and request is None and feedback is None:
+            if result_request := result_revision_request(context, prior):
+                request, analysis_ref = result_request
         if request is None and feedback is None:
             raise ToolExecutionError(
                 "PLAN_REVISION_NOT_AUTHORIZED",
                 (
-                    "The approved dataset plan remains the exact human-reviewed "
-                    "contract. Repair and retry SQL against the same approved plan; "
-                    "do not save or request review for another dataset plan."
+                    "The approved dataset plan is unchanged. This attempted "
+                    "revision has no current human authorization. Continue only "
+                    "within the approved contract; a changed plan requires "
+                    "explicit human revision feedback, clarification or a later request."
                 ),
                 recoverable=True,
+                details={
+                    "approved_plan": {
+                        "id": prior.id, "kind": prior.kind, "version": prior.version,
+                    },
+                    "instruction": (
+                        "Preserve the approved plan and existing dataset. Do not "
+                        "repeat this rejected revision unchanged. A rejected "
+                        "revision alone does not block analysis supported by the "
+                        "approved contract. If it cannot support the requested answer, "
+                        "give a visible explanation of the mismatch and its effect, "
+                        "state what data or results remain available, and explain "
+                        "the existing human-authorized next step. Do not imply "
+                        "that rejection deleted the data or changed the plan."
+                    ),
+                },
             )
         if request is not None or (nhanes_source and feedback):
             try:
@@ -1767,6 +1841,9 @@ def _save_dataset_plan(
                     "A dataset plan revision cannot switch studies.",
                     recoverable=True,
                 )
+            if nhanes_source and feedback and feedback.content["plan_id"] != prior.id:
+                if intermediate := _pending_revision_input(store, prior):
+                    provenance["nhanes_revision_predecessor"] = intermediate
             version = prior.version + 1
             reference = store.save_artifact(
                 kind="dataset_plan",
@@ -1779,6 +1856,7 @@ def _save_dataset_plan(
                         "id": prior.id, "kind": prior.kind, "version": prior.version,
                     },
                     **({"revision_request": request} if request else {}),
+                    **({"analysis_revision": analysis_ref} if analysis_ref else {}),
                     **({"nhanes_revision_feedback": {"id": feedback.id, "version": feedback.version}}
                        if nhanes_source and feedback else {}),
                 },

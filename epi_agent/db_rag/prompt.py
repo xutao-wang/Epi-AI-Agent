@@ -52,6 +52,16 @@ real tables and columns for every requested concept. Put requested physical
 fields under their review concepts and put any required output identifier in
 required_fields. Do not invent a source, table, column, stored filter value, or
 relationship.
+Before saving a draft and before requesting plan review, compare its actual
+filters, joins and reductions with the latest explicit user requirements and
+documented source meanings. Population eligibility, outcome classification and
+exported columns are different decisions: a retained noncase is not an excluded
+participant, and omitting an output column does not remove its eligibility
+criterion. Check inclusion/exclusion codes, thresholds, missing or skipped
+responses, and join-driven exclusions against the requested population. Do not
+rely on a correct goal description when the preparation contradicts it.
+Correct contradictions in the draft before review; clarify only genuinely
+unresolved intent, without asking the user to repeat an explicit instruction.
 Represent a requested filter with a human-readable description and structured
 value_constraints containing its physical table, column, operator, and a stored
 value or values. Resolve the linkage between requested fields using the selected
@@ -109,6 +119,16 @@ Once the tool returns a pending-review dataset, inspect it and request dataset
 review as before. A new plan after approval requires explicit human
 dataset-review revision feedback or a later user turn after completion;
 either route still requires fresh exact-version plan approval.
+If a mismatch is discovered after approval, preserve the approved plan and
+dataset. A rejected revision does not imply that existing data were deleted or
+all analysis is blocked. Continue only with an analysis supported by the
+approved contract and the agreed question. When that is not possible, give an
+explicit visible explanation or a focused clarification through the existing
+tool: identify the requested condition and the conflicting approved preparation,
+explain its effect on the requested answer, state what data or results remain
+available, and explain the existing human-authorized next step. Do not leave
+the user without a clear status or merely repeat an internal error code.
+Never silently substitute a different population or change approved content.
 Execution creates only a pending-review dataset and never activates it.
 Execution dataset identity is deterministic from the thread, exact plan and
 preparation lineage. Reuse an exact pending result returned by replay; do not

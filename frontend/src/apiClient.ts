@@ -15,6 +15,7 @@ import type {
 } from "./types";
 
 type FetchImpl = typeof fetch;
+type ResumeRequest = ResumeInterruptPayload & { model_name?: string };
 import type { FeedbackPayload, FeedbackResult } from "./Feedback";
 
 export const LOCAL_SESSION_ID = "00000000-0000-4000-8000-000000000001";
@@ -281,7 +282,7 @@ export async function resumeInterrupt(
   apiBase = "",
   threadId: string,
   interruptId: string,
-  payload: ResumeInterruptPayload,
+  payload: ResumeRequest,
 ): Promise<ResumeInterruptAccepted> {
   const response = await fetchImpl(
     apiUrl(
@@ -512,6 +513,26 @@ export function createApiClient({
     deleteConversation(threadId: string) {
       return deleteConversation(localFetch, apiBase, threadId);
     },
+    async getReadiness(signal: AbortSignal) {
+      const response = await fetchImpl(apiUrl(apiBase, "/api/readiness"), {
+        cache: "no-store", signal,
+      });
+      if (!response.ok && response.status !== 503) throw new ApiError(response.status);
+      const { status, release_id } = await response.json();
+      if (response.status === 503 && status === "maintenance") return null;
+      if (!response.ok || status !== "ready" || typeof release_id !== "string" || !release_id) {
+        throw new ApiError(503);
+      }
+      return release_id as string;
+    },
+    refreshWorkspace(threadId: string | null, signal: AbortSignal) {
+      const fresh: FetchImpl = (input, init) =>
+        localFetch(input, { ...init, cache: "no-store", signal });
+      return Promise.all([
+        getRuntimeOptions(fresh, apiBase),
+        threadId ? getThreadState(fresh, apiBase, threadId) : null,
+      ]);
+    },
     getRuntimeOptions() {
       return getRuntimeOptions(localFetch, apiBase);
     },
@@ -561,9 +582,13 @@ export function createApiClient({
     resumeInterrupt(
       threadId: string,
       interruptId: string,
-      payload: ResumeInterruptPayload,
+      payload: ResumeRequest,
     ) {
-      return resumeInterrupt(localFetch, apiBase, threadId, interruptId, payload);
+      const signal = AbortSignal.timeout(45_000);
+      return resumeInterrupt(
+        (input, init) => localFetch(input, { ...init, signal }),
+        apiBase, threadId, interruptId, payload,
+      );
     },
     getDatasetPreview(threadId: string, datasetId: string, limit = 100) {
       return getDatasetPreview(localFetch, apiBase, threadId, datasetId, limit);

@@ -21,6 +21,8 @@ from epi_agent.protocol import ToolExecutionError
 
 
 TOOL_ARGUMENT_REPAIR_REQUIRED_CODE = "TOOL_ARGUMENT_REPAIR_REQUIRED"
+TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE = "TOOL_ARGUMENT_REPAIR_EXHAUSTED"
+REPEATED_TOOL_CALL_REJECTED_CODE = "REPEATED_TOOL_CALL_REJECTED"
 INTERNAL_TOOL_ERROR_CODE = "INTERNAL_TOOL_ERROR"
 INTERNAL_TOOL_ERROR_MESSAGE = (
     "A tool failed unexpectedly. This request was stopped, but you can "
@@ -84,31 +86,49 @@ def _message_json(message: BaseMessage) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _historical_argument_feedback(message: SystemMessage) -> SystemMessage:
-    if _message_json(message).get("code") != TOOL_ARGUMENT_REPAIR_REQUIRED_CODE:
-        return message
-    return message.model_copy(update={
-        "content": json.dumps({
-            "code": TOOL_ARGUMENT_REPAIR_REQUIRED_CODE,
-            "message": "An earlier tool call had malformed arguments.",
-        }, sort_keys=True),
-    })
+def pending_argument_repair(messages: Sequence[BaseMessage]) -> tuple[int, set[str]]:
+    """Locate the latest rejected argument batch in the current user turn."""
+    start = len(messages)
+    tools: set[str] = set()
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, ToolMessage):
+            if message.status != "error":
+                continue
+            error = _message_json(message).get("error")
+            if isinstance(error, dict) and error.get("code") == "INVALID_ARGUMENTS":
+                start = index
+                if message.name:
+                    tools.add(message.name)
+        elif start < len(messages) or isinstance(message, HumanMessage):
+            break
+        elif isinstance(message, SystemMessage):
+            payload = _message_json(message)
+            if payload.get("code") == TOOL_ARGUMENT_REPAIR_REQUIRED_CODE:
+                return index, {
+                    call["name"] for call in payload.get("invalid_calls") or []
+                    if isinstance(call, dict) and isinstance(call.get("name"), str) and call["name"]
+                }
+    return start, tools
 
 
 def _sanitize_tool_error(
-    message: BaseMessage, *, historical: bool, historical_repair: bool,
-) -> BaseMessage:
+    message: BaseMessage, *, historical: bool, historical_repair: bool, expired: bool,
+    text_only: bool,
+) -> tuple[BaseMessage, bool]:
+    """Separate sensitive output redaction from expiry of one-time instructions."""
     if not isinstance(message, ToolMessage) or message.status != "error":
-        return message
+        return message, False
     payload = _message_json(message)
     error = payload.get("error")
     if not isinstance(error, dict):
-        return message
+        return message, False
     details = error.get("details")
     if not isinstance(details, dict):
         details = {}
     has_partial_output = "partial_output_text" in details
-    if historical and (has_partial_output or "failed_analysis_run" in details):
+    historical_analysis = historical and (has_partial_output or "failed_analysis_run" in details)
+    if historical_analysis:
         error["message"] = "A prior Python run failed without producing an approved result."
         error["details"] = _historical_analysis_failure_details(details)
     elif historical_repair:
@@ -116,9 +136,22 @@ def _sanitize_tool_error(
         error.pop("details", None)
     elif has_partial_output:
         error["details"] = _model_error_details(details)
+    elif expired and error.get("code") in ("INVALID_ARGUMENTS", TOOL_ARGUMENT_REPAIR_EXHAUSTED_CODE):
+        error.pop("details", None)
+    elif text_only and "instruction" in details:
+        for key in ("instruction", "repair_required", "repair_attempts_remaining"):
+            details.pop(key, None)
+    elif (
+        error.get("code") == REPEATED_TOOL_CALL_REJECTED_CODE
+        and (historical or not error.get("recoverable"))
+        and "instruction" in details
+    ):
+        # Older checkpoints also carried the final-response instruction inline.
+        details.pop("instruction")
     else:
-        return message
-    return message.model_copy(update={"content": json.dumps(payload, sort_keys=True)})
+        return message, False
+    sanitized = message.model_copy(update={"content": json.dumps(payload, sort_keys=True)})
+    return sanitized, historical_analysis or historical_repair or has_partial_output
 
 
 def _historical_assistant_replay(
@@ -146,6 +179,7 @@ def _historical_assistant_replay(
 
 def sanitize_tool_error_history(
     messages: Sequence[BaseMessage], *, published_assistant_texts: set[str],
+    argument_repair_pending: bool = False, text_only: bool = False,
 ) -> list[BaseMessage]:
     """Keep current repair feedback and prepare safe replay of prior turns."""
     # This history precedes insertion of any synthetic model-context messages.
@@ -157,20 +191,32 @@ def sanitize_tool_error_history(
         -1,
     )
     sanitized_messages: list[BaseMessage] = []
+    active_from = (
+        pending_argument_repair(messages)[0] if argument_repair_pending and not text_only else len(messages)
+    )
     failed_turn = False
     replay_required = False
     for index, message in enumerate(messages):
         historical = index < latest_user_index
-        sanitized = _sanitize_tool_error(
+        sanitized, sensitive = _sanitize_tool_error(
             message, historical=historical, historical_repair=historical and failed_turn,
+            expired=index < active_from, text_only=text_only,
         )
-        if sanitized is not message:
+        if sensitive:
             failed_turn = True
             replay_required = True
         elif isinstance(message, HumanMessage):
             failed_turn = False
-        elif historical and failed_turn and isinstance(message, SystemMessage):
-            sanitized = _historical_argument_feedback(message)
+        elif isinstance(message, SystemMessage) and index < active_from:
+            payload = _message_json(message)
+            if payload.get("code") == TOOL_ARGUMENT_REPAIR_REQUIRED_CODE:
+                summary = {"message": "An earlier tool call had malformed arguments."}
+                if not historical:
+                    summary["invalid_calls"] = payload.get("invalid_calls", [])
+                sanitized = message.model_copy(update={"content": json.dumps(summary, sort_keys=True)})
+            elif text_only and payload.get("code") == "WORK_INCOMPLETE" and "instruction" in payload:
+                payload.pop("instruction")
+                sanitized = message.model_copy(update={"content": json.dumps(payload, sort_keys=True)})
         elif isinstance(message, AIMessage) and replay_required:
             updates: dict[str, Any] = {}
             if failed_turn and historical:
@@ -190,6 +236,9 @@ def sanitize_tool_error_history(
                 updates["response_metadata"] = metadata
             if updates:
                 sanitized = message.model_copy(update=updates)
+        # Follow-ups and text-only replies must not restore a retry prompt via a response ID.
+        if (historical or text_only) and sanitized is not message:
+            replay_required = True
         sanitized_messages.append(sanitized)
     return sanitized_messages
 

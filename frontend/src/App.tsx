@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, createApiClient, type ApiClient } from "./apiClient";
+import { needsReconciliation, useDeploymentRecovery } from "./useDeploymentRecovery";
 import AgentActivityTimeline from "./AgentActivityTimeline";
 import AttachmentComposer from "./AttachmentComposer";
 import AnalysisResultReview from "./AnalysisResultReview";
@@ -65,6 +66,7 @@ const EMPTY_RUNTIME_SETTINGS: RuntimeSettings = {
 
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) {
+    if (error.status === 503) return "Service temporarily unavailable. Check the conversation before trying again.";
     const detail =
       typeof error.detail === "string"
         ? error.detail
@@ -234,6 +236,31 @@ export default function App({
   >({});
   const [isModelLockHintVisible, setIsModelLockHintVisible] = useState(false);
   const [isLoadingConversation, setIsLoadingConversation] = useState(false);
+  const { pause, reconcile, problem } = useDeploymentRecovery(
+    apiClient, threadId,
+    isSubmitting || isResuming || isCancelling || isLoadingConversation || isUploadingAttachments,
+    (options, next, reviewId) => {
+      if (selectedThreadIdRef.current !== (next?.thread_id ?? null)) return;
+      setRuntimeOptions(options);
+      setReplacementModelName((id) => options.models.some((model) => model.id === id) ? id : "");
+      if (next) {
+        const sameReview = reviewId && next.active_interrupt?.id === reviewId;
+        if (sameReview && next.run.state === "running") {
+          acceptedInterruptRef.current = { threadId: next.thread_id, interruptId: reviewId };
+        }
+        applyThreadState(next);
+        if (reviewId) {
+          setError(sameReview && next.run.state === "interrupted" && !next.model_replacement_required
+            ? "Your review is still pending. Check your selections and submit again."
+            : null);
+        }
+      } else {
+        setSelectedRuntimeSettings((current) => normalizeNewConversationRuntimeSettings(current, options));
+      }
+      if (loadConversationHistory) void refreshSavedConversations();
+    },
+  );
+
   const [restoredReviewThreadId, setRestoredReviewThreadId] = useState<
     string | null
   >(null);
@@ -251,7 +278,8 @@ export default function App({
       })
       .catch((optionsError: unknown) => {
         if (isMounted) {
-          setError(errorMessage(optionsError));
+          if (needsReconciliation(optionsError)) reconcile(optionsError);
+          else setError(errorMessage(optionsError));
         }
       });
 
@@ -357,6 +385,9 @@ export default function App({
   }, [state]);
 
   function applyThreadState(nextState: ApiThreadState) {
+    if (nextState.review_submission_pending) {
+      reconcile(null, nextState.active_interrupt?.id);
+    }
     const accepted = acceptedInterruptRef.current;
     if (accepted?.threadId === nextState.thread_id) {
       if (
@@ -579,7 +610,7 @@ export default function App({
   const needsFinalCostRefresh = costRefreshSequence > handledCostRefreshRef.current;
 
   useEffect(() => {
-    if (!threadId || isCancelling || isSubmitting || isResuming ||
+    if (pause || !threadId || isCancelling || isSubmitting || isResuming ||
         (state?.run.state !== "running" && !hasPendingCost && !hasPendingTitleCost && !needsFinalCostRefresh)) {
       return;
     }
@@ -647,7 +678,7 @@ export default function App({
         window.clearTimeout(timeoutId);
       }
     };
-  }, [apiClient, isCancelling, isSubmitting, isResuming, state?.run.state, threadId, hasPendingCost,
+  }, [apiClient, pause, isCancelling, isSubmitting, isResuming, state?.run.state, threadId, hasPendingCost,
     hasPendingTitleCost, needsFinalCostRefresh, costRefreshSequence]);
 
   async function handleRequestError(
@@ -707,6 +738,17 @@ export default function App({
     return nextThreadId;
   }
 
+  function confirmModelReplacement() {
+    if (!state?.model_replacement_required) return true;
+    if (!replacementModel) {
+      setError("Choose an available model before continuing this conversation.");
+      return false;
+    }
+    return window.confirm(
+      `This conversation used ${state.model_label ?? state.model_name ?? "an unavailable model"}. Continue with ${replacementModel.label}?`,
+    );
+  }
+
   async function submitMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -715,6 +757,7 @@ export default function App({
       (attachment) => attachment.id,
     );
     if (
+      pause || state?.active_interrupt ||
       (!text && !attachmentIds.length) ||
       !runtimeOptions ||
       isSubmitting ||
@@ -726,21 +769,7 @@ export default function App({
       return;
     }
 
-    const replacementModel = state?.model_replacement_required
-      ? runtimeOptions.models.find((model) => model.id === replacementModelName)
-      : undefined;
-    if (state?.model_replacement_required && !replacementModel) {
-      setError("Choose an available model before continuing this conversation.");
-      return;
-    }
-    if (
-      replacementModel &&
-      !window.confirm(
-        `This conversation used ${state?.model_label ?? state?.model_name ?? "an unavailable model"}. Continue with ${replacementModel.label}?`,
-      )
-    ) {
-      return;
-    }
+    if (!confirmModelReplacement()) return;
 
     const optimisticMessageId = `pending-user-${Date.now()}`;
     const optimisticMessage: ConversationMessageType = {
@@ -791,6 +820,10 @@ export default function App({
       setAttachmentErrors([]);
       setError(null);
     } catch (submitError) {
+      if (submitError instanceof ApiError && submitError.status === 503 &&
+          (activeThreadId === null || selectionGenerationRef.current === generation)) {
+        reconcile(submitError);
+      }
       if (
         activeThreadId &&
         generation !== null &&
@@ -918,6 +951,8 @@ export default function App({
       selectedThreadIdRef.current !== ownerThreadId ||
       state?.thread_id !== ownerThreadId ||
       state.active_interrupt?.id !== ownerInterruptId ||
+      state.review_submission_pending ||
+      pause ||
       isSubmitting ||
       isResuming ||
       state?.run.state === "running"
@@ -925,6 +960,7 @@ export default function App({
       return;
     }
     const generation = selectionGenerationRef.current;
+    if (!confirmModelReplacement()) return;
     const interruptAtSubmission = state.active_interrupt;
 
     const activeClarification =
@@ -957,7 +993,7 @@ export default function App({
       const accepted = await apiClient.resumeInterrupt(
         ownerThreadId,
         ownerInterruptId,
-        payload,
+        replacementModel ? { ...payload, model_name: replacementModel.id } : payload,
       );
       if (
         selectionGenerationRef.current !== generation ||
@@ -970,7 +1006,7 @@ export default function App({
         accepted.interrupt_id !== ownerInterruptId ||
         accepted.run_state !== "running"
       ) {
-        throw new Error("The review response did not match the selected conversation. Refresh to check its status.");
+        throw new SyntaxError("The review receipt did not match the selected conversation.");
       }
       acceptedInterruptRef.current = { threadId: ownerThreadId, interruptId: ownerInterruptId };
       setState((current) => {
@@ -983,6 +1019,10 @@ export default function App({
         return {
           ...current,
           active_interrupt: null,
+          ...(replacementModel && {
+            model_name: replacementModel.id, model_label: replacementModel.label,
+            model_available: true, model_replacement_required: false,
+          }),
           run: {
             ...current.run, state: "running", error: null,
             error_code: null, user_message: null,
@@ -1004,7 +1044,15 @@ export default function App({
           return pending;
         });
       }
-      await handleRequestError(resumeError, ownerThreadId, generation);
+      if (selectionGenerationRef.current !== generation ||
+          selectedThreadIdRef.current !== ownerThreadId) return;
+      if (needsReconciliation(resumeError) ||
+          (resumeError instanceof ApiError && resumeError.status === 409)) {
+        setError(null);
+        reconcile(resumeError, ownerInterruptId);
+      } else {
+        await handleRequestError(resumeError, ownerThreadId, generation);
+      }
     } finally {
       if (
         selectionGenerationRef.current === generation &&
@@ -1093,18 +1141,24 @@ export default function App({
   const isAwaitingHumanReview =
     Boolean(activeInterrupt) || hasUnprojectableInterrupt;
   const isConversationTransitionBusy =
+    (Boolean(pause) && !problem) ||
     isSubmitting ||
     isResuming ||
     isCancelling ||
     isUploadingAttachments ||
     isLoadingConversation;
-  const isBusy = isConversationTransitionBusy || isRunInFlight;
+  const isBusy = Boolean(pause) || isConversationTransitionBusy || isRunInFlight;
   const isComposerDisabled =
     !runtimeOptions || isBusy || isAwaitingHumanReview;
   const requiresModelReplacement = Boolean(state?.model_replacement_required);
+  const replacementModel = requiresModelReplacement
+    ? runtimeOptions?.models.find((model) => model.id === replacementModelName)
+    : undefined;
+  const reviewDisabled = isBusy || Boolean(state?.review_submission_pending) ||
+    (requiresModelReplacement && !replacementModel);
   const isSendDisabled =
     isComposerDisabled ||
-    (requiresModelReplacement && !replacementModelName) ||
+    (requiresModelReplacement && !replacementModel) ||
     (!message.trim() && stagedAttachments.length === 0) ||
     attachmentErrors.length > 0;
   const showInitialChatPrompt = !(state?.conversation.length);
@@ -1198,6 +1252,38 @@ export default function App({
     activityTitle && !hasActivityForLatestUser,
   );
 
+  const replacementNotice = requiresModelReplacement ? (
+    <section className="model-replacement-notice" role="alert">
+      <p>
+        This conversation used {state?.model_label ?? state?.model_name},
+        which is not currently available. Choose an available model to continue.
+      </p>
+      <label>
+        Replacement model
+        <select
+          aria-label="Replacement model"
+          disabled={isBusy || !runtimeOptions}
+          onChange={(event) => {
+            setReplacementModelName(event.target.value);
+            setError(null);
+          }}
+          value={replacementModelName}
+        >
+          <option value="">Choose a model</option>
+          {modelProviderGroups.map((group) => (
+            <optgroup key={group.label} label={group.label}>
+              {group.models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.label}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+      </label>
+    </section>
+  ) : null;
+
   function renderActiveInterrupt(interrupt: ActiveInterrupt) {
     if (!threadId) {
       return null;
@@ -1209,7 +1295,7 @@ export default function App({
       case "dataset_plan_review":
         return (
           <DbRagReview
-            disabled={isBusy}
+            disabled={reviewDisabled}
             interrupt={interrupt}
             onDecision={onResume}
           />
@@ -1218,7 +1304,7 @@ export default function App({
         return (
           <DbRagDatasetReview
             apiClient={apiClient}
-            disabled={isBusy}
+            disabled={reviewDisabled}
             interrupt={interrupt}
             onResume={onResume}
             threadId={threadId}
@@ -1228,24 +1314,23 @@ export default function App({
         return (
           <AnalysisResultReview
             apiClient={apiClient}
-            disabled={isBusy}
+            disabled={reviewDisabled}
             interrupt={interrupt}
             onResume={onResume}
             threadId={threadId}
           />
         );
       case "agent_clarification":
-        return activeClarificationWasSubmitted ? null : (
-          <Clarification
-            disabled={isBusy}
-            interrupt={interrupt}
-            onResume={onResume}
-          />
+        return (
+          <div hidden={activeClarificationWasSubmitted}>
+            <Clarification disabled={reviewDisabled} interrupt={interrupt} onResume={onResume} />
+          </div>
         );
       case "model_output_limit":
         return (
           <ModelOutputLimit
-            disabled={isBusy}
+            replacement={requiresModelReplacement ? replacementModel ?? null : undefined}
+            disabled={reviewDisabled}
             interrupt={interrupt}
             onResume={onResume}
           />
@@ -1259,7 +1344,7 @@ export default function App({
     <>
     <Feedback key={String(authenticatedUser?.profile.sub ?? "local-user")}
       ownerId={String(authenticatedUser?.profile.sub ?? "local-user")}
-      submit={apiClient.submitFeedback} initialName={String(authenticatedUser?.profile.name ?? "")} />
+      paused={Boolean(pause)} submit={apiClient.submitFeedback} initialName={String(authenticatedUser?.profile.name ?? "")} />
     <AppShell
       headerAction={
         <div className="header-actions">
@@ -1292,7 +1377,7 @@ export default function App({
         </div>
       }
       sidebar={
-        <div className="settings-panel">
+        <div className="settings-panel" inert={Boolean(pause) && !problem}>
           <ConversationHistory
             activeThreadId={threadId}
             actionsDisabled={isBusy}
@@ -1307,6 +1392,15 @@ export default function App({
       }
       conversation={
         <>
+          {pause && (
+            <div className="deployment-notice" role="status">
+              {problem || (pause.reason === "maintenance"
+                ? "Updating Epi-Agent. Keep this tab open. Submissions will resume when the update finishes."
+                : pause.reviewId
+                  ? "Checking your review. We’ll restore your selections if the decision is still pending."
+                  : "Reconnecting to Epi-Agent. Keep this tab open while we check for updates.")}
+            </div>
+          )}
           {isLoadingConversation ? (
             <section className="conversation-loading" role="status">
               Loading selected conversation…
@@ -1410,7 +1504,12 @@ export default function App({
               This conversation was previously paused and is awaiting your review.
             </p>
           ) : null}
-          {activeInterrupt ? renderActiveInterrupt(activeInterrupt) : null}
+          {activeInterrupt && (
+            <Fragment key={activeInterrupt.id}>
+              {replacementNotice}
+              {renderActiveInterrupt(activeInterrupt)}
+            </Fragment>
+          )}
           {optimisticClarifications.length ? (
             <ClarificationTrace exchanges={optimisticClarifications} />
           ) : null}
@@ -1427,37 +1526,7 @@ export default function App({
             {chatDisabledReason ? (
               <p className="message-form-note">{chatDisabledReason}</p>
             ) : null}
-            {requiresModelReplacement ? (
-              <section className="model-replacement-notice" role="alert">
-                <p>
-                  This conversation used {state?.model_label ?? state?.model_name},
-                  which is not currently available. Choose an available model to continue.
-                </p>
-                <label>
-                  Replacement model
-                  <select
-                    aria-label="Replacement model"
-                    disabled={isBusy || !runtimeOptions}
-                    onChange={(event) => {
-                      setReplacementModelName(event.target.value);
-                      setError(null);
-                    }}
-                    value={replacementModelName}
-                  >
-                    <option value="">Choose a model</option>
-                    {modelProviderGroups.map((group) => (
-                      <optgroup key={group.label} label={group.label}>
-                        {group.models.map((model) => (
-                          <option key={model.id} value={model.id}>
-                            {model.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                  </select>
-                </label>
-              </section>
-            ) : null}
+            {!activeInterrupt && replacementNotice}
             <textarea
               aria-label="Ask a question about your dataset!"
               disabled={isComposerDisabled}
@@ -1533,7 +1602,7 @@ export default function App({
                     <button
                       aria-label={isCancelling ? "Cancelling run" : "Cancel run"}
                       className="cancel-run-button"
-                      disabled={isCancelling}
+                      disabled={Boolean(pause) || isCancelling}
                       onClick={() => void cancelActiveRun()}
                       type="button"
                     >

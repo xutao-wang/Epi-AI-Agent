@@ -80,12 +80,16 @@ _NOVA = {
     "amazon.nova-lite-v1:0": _Capabilities(300_000, 10_000, True),
     "amazon.nova-pro-v1:0": _Capabilities(300_000, 10_000, True),
 }
+KIMI_PRO = "moonshotai.kimi-k3.1"
+OPUS_55 = "anthropic.claude-opus-5-5"
 _NAMED_MODELS = {
-    "openai.gpt-5.6-luna": _Capabilities(1_050_000, 128_000, True, False, "low", True),
-    "openai.gpt-5.6-terra": _Capabilities(1_050_000, 128_000, True, False, None, True),
-    "openai.gpt-5.6-sol": _Capabilities(1_050_000, 128_000, True, False, "low", True),
+    # AWS publishes a 1M context for Kimi. Limit output to the reviewed app ceiling.
+    KIMI_PRO: _Capabilities(1_000_000, 49_152, True, False, requires_profile=True),
+    OPUS_55: _Capabilities(1_000_000, 128_000, True, False, requires_profile=True),
+    "openai.gpt-6.1-terra": _Capabilities(1_050_000, 128_000, True, False, None, True),
+    "openai.gpt-6.1-sol": _Capabilities(1_000_000, 131_072, True, False, requires_profile=True),
     "anthropic.claude-sonnet-5": _Capabilities(1_000_000, 128_000, True, False, "medium", True),
-    "anthropic.claude-sonnet-5-5": _Capabilities(1_000_000, 128_000, True, False, "high", True),
+    "anthropic.claude-sonnet-5-5": _Capabilities(1_000_000, 128_000, True, False, requires_profile=True),
     "deepseek.v3.2": _Capabilities(163_840, 8_192),
     "minimax.minimax-m2.5": _Capabilities(196_608, 8_192),
     "qwen.qwen3-coder-next": _Capabilities(262_144, 16_384),
@@ -141,7 +145,9 @@ def _profile(base: str, name: str, target: str, scope: str, settings: BedrockSet
         supports_sampling_controls=cap.sampling,
         supports_vision=cap.vision, supports_mid_conversation_system=False,
         context_window_tokens=cap.context,
-        summary=f"Native Converse with tools and streaming; {scope} routing. Account invocation access is checked when used.",
+        summary=(f"Bedrock Chat Completions with tools and streaming, {scope} routing."
+                 if base == KIMI_PRO else
+                 f"Native Converse with tools and streaming; {scope} routing. Account invocation access is checked when used."),
         initial_output_tokens=min(4_096, cap.output), automatic_output_token_ceiling=min(8_192, cap.output),
         user_output_token_increment=min(4_096, cap.output), absolute_output_token_ceiling=cap.output,
         request_timeout_seconds=180, workflow_timeout_seconds=600,
@@ -149,7 +155,7 @@ def _profile(base: str, name: str, target: str, scope: str, settings: BedrockSet
     )
 
 
-def discover_bedrock_profiles(environ: Mapping[str, str], *, client: Any = None, mantle_discoverer=None) -> dict[str, ModelRuntimeProfile]:
+def discover_bedrock_profiles(environ: Mapping[str, str], *, client: Any = None) -> dict[str, ModelRuntimeProfile]:
     """Discover native, supported candidates. Does not invoke models.
 
     ListFoundationModels is unpaginated; ListInferenceProfiles supports nextToken.
@@ -230,18 +236,7 @@ def discover_bedrock_profiles(environ: Mapping[str, str], *, client: Any = None,
             if target.startswith("global.") or scope == "Application":
                 profile = _profile(base, name, target, scope, settings, cap, explicit=True)
                 profiles[profile.model_id] = profile
-    from utils.bedrock_mantle import counterpart_profiles, discover_mantle_model_ids, matching_sources
     configured = load_custom_model_profiles(environ=environ)
-    if matching_sources(configured):
-        try:
-            mantle_ids = (mantle_discoverer or discover_mantle_model_ids)(settings)
-            profiles.update(counterpart_profiles(configured, mantle_ids, settings))
-        except Exception:
-            # Discovery errors may contain credential-bearing request objects.
-            # Preserve usable Converse models and report only safe context.
-            logging.getLogger(__name__).warning(
-                "AWS Mantle discovery unavailable or Gemma source ambiguous; no Gemma counterpart added."
-            )
     for model_id, override in configured.items():
         if override.provider == "bedrock" and override.bedrock_region == settings.region:
             bases = observed_bases.get(override.served_model_id, set())
@@ -314,15 +309,22 @@ def build_bedrock_chat(profile: ModelRuntimeProfile, api_key: str, *, temperatur
     if profile.bedrock_region:
         settings_env["BEDROCK_REGION"] = profile.bedrock_region
     settings = resolve_bedrock_settings(settings_env)
-    from utils.bedrock_mantle import MANTLE_GEMMA, build_mantle_chat
-    if profile.served_model_id == MANTLE_GEMMA:
-        return build_mantle_chat(profile, settings, temperature=temperature, top_p=top_p,
-                                 **({"request_attempts": request_attempts} if request_attempts is not None else {}))
     base_model = profile.bedrock_base_model_id or profile.served_model_id
     if not profile.bedrock_base_model_id and base_model.split(".")[0] in {
         "us", "eu", "apac", "global", "us-gov", "sa", "amer", "au", "jp", "in",
     }:
         base_model = base_model.partition(".")[2]
+    if base_model == KIMI_PRO:
+        # Converse ignores effort validation and rejects replayed thinking on
+        # multi-turn calls. Use AWS Runtime's OpenAI-compatible chat endpoint.
+        from utils.bedrock_chat_completions import BedrockChatCompletions
+        return BedrockChatCompletions(
+            model=profile.served_model_id, api_key=SecretStr(api_key),
+            base_url=_aws_endpoint("bedrock-runtime", settings.region) + "/openai/v1",
+            timeout=profile.request_timeout_seconds, max_retries=(request_attempts or 3) - 1,
+            max_tokens=profile.initial_output_tokens, use_responses_api=False, stream_usage=True,
+            reasoning_effort=profile.reasoning.effort if profile.reasoning else None,
+        )
     kwargs: dict[str, Any] = dict(
         base_model=base_model,
         provider=base_model.split(".")[0],
@@ -342,7 +344,21 @@ def build_bedrock_chat(profile: ModelRuntimeProfile, api_key: str, *, temperatur
         # temperature when both controls are set; topP remains usable alone.
         if top_p is not None and not ("anthropic.claude" in base_model and temperature is not None):
             kwargs["top_p"] = top_p
-    if profile.reasoning is not None:
+    if base_model in {"anthropic.claude-sonnet-5-5", OPUS_55}:
+        # Keep the default adaptive mode and protect edited agent histories.
+        # Omit output_config entirely unless the operator selected an effort.
+        fields = {
+            # Bedrock moves the checkpoint as the conversation grows. Keep the
+            # default five-minute TTL in sync with conversation_cost_prices.json.
+            "cache_control": {"type": "ephemeral"},
+            "anthropic_beta": ["thinking-binding-controls-2026-08-01"],
+            "thinking": {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+        }
+        if profile.reasoning is not None:
+            fields["output_config"] = {"effort": profile.reasoning.effort}
+        kwargs["additional_model_request_fields"] = fields
+        kwargs["supports_tool_choice_values"] = ("auto",)
+    elif profile.reasoning is not None:
         if "openai.gpt-" in base_model:
             kwargs["additional_model_request_fields"] = {"reasoning": {"effort": profile.reasoning.effort}}
         elif "anthropic.claude-sonnet-5" in base_model:
@@ -350,16 +366,9 @@ def build_bedrock_chat(profile: ModelRuntimeProfile, api_key: str, *, temperatur
                 "thinking": {"type": "adaptive"},
                 "output_config": {"effort": profile.reasoning.effort},
             }
-            if base_model == "anthropic.claude-sonnet-5-5":
-                # Agent reminders and review resumes can edit an earlier turn.
-                # AWS documents these Converse fields for discarding thinking
-                # whose signature no longer matches that conversation prefix.
-                fields = kwargs["additional_model_request_fields"]
-                fields["anthropic_beta"] = ["thinking-binding-controls-2026-08-01"]
-                fields["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
             kwargs["supports_tool_choice_values"] = ("auto",)
         else:
-            raise ValueError("Bedrock reasoning overrides are supported for OpenAI GPT and Claude Sonnet 5 models.")
+            raise ValueError("Bedrock reasoning overrides are supported for OpenAI GPT and supported Claude 5 models.")
     if base_model == "deepseek.v3.2":
         from utils.bedrock_converse import ChatBedrockDeepSeekV32
         return ChatBedrockDeepSeekV32(**kwargs)

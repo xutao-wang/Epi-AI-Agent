@@ -52,8 +52,8 @@ def boundary(tmp_path):
     builder.add_edge('model', END)
     graph = builder.compile(checkpointer=SqliteSaver(connection))
     runtime = ReportAgentApiRuntime(lambda _settings, _context: graph,
-        {'model_name': 'gpt-5.6-terra', 'max_steps': 4, 'timeout_seconds': 5},
-        ['gpt-5.6-terra'], runtime_root=tmp_path / 'runtime',
+        {'model_name': 'gpt-6.1-terra', 'max_steps': 4, 'timeout_seconds': 5},
+        ['gpt-6.1-terra'], runtime_root=tmp_path / 'runtime',
         checkpoint_path=database, history_store=ConversationHistoryStore(database))
     client = TestClient(create_app(runtime, provider_api_key="unit-offline"))
     session = '00000000-0000-4000-8000-000000000001'
@@ -160,11 +160,11 @@ def test_empty_or_assistant_only_snapshot_is_not_user_work(values):
 
 def test_fresh_runtime_recovers_durable_accepted_turn(boundary):
     b = boundary
-    b.runtime.history_store.create(b.identity.owner_user_id, b.thread_id, model_name='gpt-5.6-terra')
+    b.runtime.history_store.create(b.identity.owner_user_id, b.thread_id, model_name='gpt-6.1-terra')
     state = _initial_graph_state(b.thread_id, HumanMessage(content='Accepted before restart'))
     b.graph.update_state(b.config, state, as_node=START)
     recovered = ReportAgentApiRuntime(lambda _settings, _context: b.graph,
-        dict(b.runtime.default_runtime_settings), ['gpt-5.6-terra'],
+        dict(b.runtime.default_runtime_settings), ['gpt-6.1-terra'],
         runtime_root=b.runtime.runtime_root, checkpoint_path=b.runtime.checkpoint_path,
         history_store=ConversationHistoryStore(b.runtime.checkpoint_path))
     try:

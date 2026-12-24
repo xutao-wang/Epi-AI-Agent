@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from itertools import pairwise
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from epi_agent.artifacts import (
     NHANES_REVIEW_EXECUTION_FIELDS, StoredArtifact, _same_fields, _valid_artifact_identity, dataset_plan_from_artifact,
@@ -77,10 +77,8 @@ def _latest_turn_boundary(events: list[Any]) -> list[dict[str, Any]] | None:
     return None
 
 
-def _clarification_revision_requests(
-    events: list[Any], plan_created: datetime | None = None,
-) -> list[FollowUpRevisionRequest]:
-    """Validate recorded answers from the open user turn in chronological order."""
+def open_investigator_turn(events: list[Any]) -> list[dict[str, Any]]:
+    """Return the validated, still open turn only if the investigator intervened."""
     segment = []
     for event in reversed(events):
         if not isinstance(event, dict) or (
@@ -94,7 +92,7 @@ def _clarification_revision_requests(
         return []
     segment.reverse()
     answers = [event for event in segment if event.get("type") == "clarification_exchange"]
-    if not answers:
+    if not answers and not any(e.get("decision") == "revise" for e in segment):
         return []
     user = segment[0]
     try:
@@ -114,6 +112,15 @@ def _clarification_revision_requests(
                for answer in answers)
     ):
         return []
+    return segment
+
+
+def _clarification_revision_requests(
+    events: list[Any], plan_created: datetime | None = None,
+) -> list[FollowUpRevisionRequest]:
+    """Validate recorded answers from the open user turn in chronological order."""
+    answers = [event for event in open_investigator_turn(events)
+               if event.get("type") == "clarification_exchange"]
     return [{
         "event_id": answer["event_id"],
         "user_turn_hash": answer["user_turn_hash"],
@@ -187,8 +194,8 @@ def follow_up_revision_request(
     }
 
 
-def _current_dataset_review(events: list[Any]) -> list[dict[str, Any]]:
-    """Find this turn and the bounds of its most recent dataset decision."""
+def _current_dataset_reviews(events: list[Any]) -> list[dict[str, Any]]:
+    """Keep the preceding decision as the lower time bound for each review."""
     decisions = []
     for event in reversed(events):
         if not isinstance(event, dict) or (
@@ -197,7 +204,7 @@ def _current_dataset_review(events: list[Any]) -> list[dict[str, Any]]:
             break
         if event.get("type") == "user":
             return [event, *reversed(decisions)] if decisions else []
-        if (len(decisions) < 2 and event.get("type") == "review_decision"
+        if (event.get("type") == "review_decision"
                 and (event.get("review_kind") == "dataset" or "dataset_revision" in event)):
             decisions.append(event)
     return []
@@ -229,69 +236,74 @@ def _identifies_python_review(artifacts: dict[str, Any], references: Any) -> boo
     return False
 
 
-def _has_pending_python_review_lineage(
+def _python_review_state(
     store: ArtifactStore, prior: StoredArtifact, feedback: StoredArtifact, report_ref: ArtifactRef,
-) -> bool:
+) -> Literal["pending", "closed", "invalid"]:
     details = feedback.content
     store.require_nhanes_reference(ArtifactRef(id=feedback.id, kind="dataset_review_feedback", version=feedback.version))
     report = store.require_nhanes_reference(report_ref)
     dataset, execution = store.dataset_for_review(details["dataset_id"], details["dataset_version"])
     study_id = prior.provenance["study_id"]
     thread_id = feedback.provenance["thread_id"]
-    if (execution != "extraction_code" or dataset.status != "pending_review" or report.status != "active"
+    if (execution != "extraction_code" or report.status != "active"
             or report.provenance.get("sql") is not None
             or report.provenance.get("study_id") != study_id
             or report.provenance.get("thread_id", thread_id) != thread_id):
-        return False
+        return "invalid"
     if not python_review_evidence_matches(
         dataset, feedback, dataset_id=dataset.id, dataset_version=dataset.version,
         plan_id=prior.id, plan_version=prior.version, study_id=study_id, thread_id=thread_id,
     ):
-        return False
+        return "invalid"
     if not matches_artifact_identity(feedback.provenance.get("quality_report"), report.id, report.version):
-        return False
+        return "invalid"
     report_fields = ("dataset_id", "dataset_version", *NHANES_REVIEW_EXECUTION_FIELDS)
     if not _same_fields(report.content, details, report_fields):
-        return False
+        return "invalid"
     for name in ("dataset", "plan", execution):
         if not matches_artifact_identity(report.provenance.get(name), details[f"{name}_id"], details[f"{name}_version"]):
-            return False
+            return "invalid"
+    # Approvals are recorded on the datasets, not as new revision events.
+    # A completed review cannot authorize an edit or block a fresh plan.
+    if dataset.status != "pending_review":
+        store.require_nhanes_review_closure(dataset, thread_id=thread_id)
+        return "closed"
     # A replacement also inherits every pending ancestor of the reviewed subset.
     store.nhanes_pending_ancestors(dataset.provenance)
-    return True
+    return "pending"
 
 
-def _has_pending_review_lineage(
+def _review_state(
     store: ArtifactStore, prior: StoredArtifact, feedback: StoredArtifact, *, python_review: bool,
-) -> bool:
+) -> Literal["pending", "closed", "invalid"]:
     details = feedback.content
     execution = "extraction_code" if python_review else "sql"
     for name in ("dataset", "quality_report", execution):
         artifact_id = details.get(f"{name}_id")
         version = details.get(f"{name}_version")
         if not _valid_artifact_identity(artifact_id, version):
-            return False
+            return "invalid"
 
     try:
         report_ref = ArtifactRef(id=details["quality_report_id"], kind="dataset_quality_report",
                                  version=details["quality_report_version"])
         if execution == "extraction_code":
-            return _has_pending_python_review_lineage(store, prior, feedback, report_ref)
+            return _python_review_state(store, prior, feedback, report_ref)
         dataset = store.require(details["dataset_id"])
         report = store.require(report_ref)
     except (KeyError, TypeError, ValueError):
-        return False
+        return "invalid"
 
     study_id = prior.provenance.get("study_id")
     if not isinstance(study_id, str) or not study_id.strip():
-        return False
+        return "invalid"
     lineage = {
         "plan_id": prior.id,
         "plan_version": prior.version,
         execution + "_id": details[execution + "_id"],
         execution + "_version": details[execution + "_version"],
     }
-    return (
+    pending = (
         dataset.id == details["dataset_id"] and dataset.version == details["dataset_version"]
         and dataset.kind in {"analysis_dataset", "dataset", "db_rag_result", "subset"}
         and dataset.status == "pending_review"
@@ -302,6 +314,7 @@ def _has_pending_review_lineage(
         and study_id == dataset.provenance.get("study_id") == report.provenance.get("study_id")
         and all(dataset.provenance.get(key) == report.content.get(key) == value for key, value in lineage.items())
     )
+    return "pending" if pending else "invalid"
 
 
 def has_current_dataset_review_feedback(context: ToolContext, prior: StoredArtifact) -> bool:
@@ -310,33 +323,81 @@ def has_current_dataset_review_feedback(context: ToolContext, prior: StoredArtif
 
 def current_dataset_review_feedback(
     context: ToolContext, prior: StoredArtifact | None = None, *, strict_unknown_review: bool = True,
+    study_id: str | None = None, preferred_plan_id: str | None = None,
 ) -> StoredArtifact | None:
     """Resolve current feedback, preserving SQL authorization when an unknown review may be ignored."""
     return dataset_feedback_for_turn(context.artifact_store, prior, thread_id=context.thread_id,
-                                     strict_unknown_review=strict_unknown_review)
+                                     strict_unknown_review=strict_unknown_review, study_id=study_id,
+                                     preferred_plan_id=preferred_plan_id)
 
 
 def dataset_feedback_for_turn(store: ArtifactStore, prior: StoredArtifact | None, *, thread_id: str,
-                              user_turn_hash: str | None = None, strict_unknown_review: bool = True) -> StoredArtifact | None:
-    """Verify that an exact pending dataset was revised during the active turn."""
-    resolve_prior = prior is None
-    reject_invalid = resolve_prior and strict_unknown_review
+                              user_turn_hash: str | None = None, strict_unknown_review: bool = True,
+                              study_id: str | None = None, preferred_plan_id: str | None = None) -> StoredArtifact | None:
+    """A review for another plan must neither grant nor displace permission."""
+    artifacts = store.snapshot()
+    events = artifacts.get("conversation_events")
+    turn = _current_dataset_reviews(events) if isinstance(events, list) else []
+    if not turn:
+        return None
+    # A replacement has its own plan ID. Prefer its original review over a
+    # later request about an unrelated dataset in the same study.
+    linked_review = None
+    if preferred_plan_id:
+        record = (artifacts.get("files") or {}).get(preferred_plan_id) or {}
+        linked_review = ((record.get("content") or {}).get("provenance") or {}).get("nhanes_revision_feedback")
+    seen = set()
+    fallback = None
+    for index in range(len(turn) - 1, 0, -1):
+        decision = turn[index]
+        if decision.get("decision") != "revise" and "dataset_revision" not in decision:
+            break
+        window = [turn[0], *turn[max(1, index - 1):index + 1]]
+        try:
+            feedback = _verified_dataset_feedback(store, artifacts, window, thread_id=thread_id,
+                                                  user_turn_hash=user_turn_hash,
+                                                  strict_unknown_review=strict_unknown_review)
+        except ValueError:
+            if prior is not None:
+                return None
+            raise
+        identity = decision.get("dataset_revision")
+        if feedback is not None:
+            key = (feedback.content["plan_id"], feedback.content["plan_version"])
+            if key not in seen and (study_id is None or feedback.provenance.get("study_id") == study_id):
+                if prior is not None:
+                    if key == (prior.id, prior.version):
+                        return feedback
+                elif (not preferred_plan_id or key[0] == preferred_plan_id
+                      or matches_artifact_identity(linked_review, feedback.id, feedback.version)):
+                    return feedback
+                elif fallback is None:
+                    fallback = feedback
+        # A legacy decision without exact IDs cannot safely be skipped.
+        if not isinstance(identity, dict):
+            break
+        seen.add((identity["plan_id"], identity["plan_version"]))
+        if prior is not None and (prior.id, prior.version) in seen:
+            return None
+    return fallback
+
+
+def _verified_dataset_feedback(
+    store: ArtifactStore, artifacts: dict[str, Any], review: list[dict[str, Any]], *,
+    thread_id: str, user_turn_hash: str | None, strict_unknown_review: bool,
+) -> StoredArtifact | None:
+    reject_invalid = strict_unknown_review
 
     def invalid_review() -> None:
         if reject_invalid:
             raise ValueError("The active dataset revision has missing or conflicting review ancestry.")
         return None
 
-    artifacts = store.snapshot()
-    events = artifacts.get("conversation_events")
     files = artifacts.get("files")
-    review = _current_dataset_review(events) if isinstance(events, list) else None
-    if not review or (review[-1].get("decision") != "revise" and "dataset_revision" not in review[-1]):
-        return None
     user, decision = review[0], review[-1]
     identity = decision.get("dataset_revision")
     native_decision = _identifies_python_review(artifacts, identity)
-    if resolve_prior and native_decision:
+    if native_decision:
         reject_invalid = True
     if not isinstance(files, dict):
         return invalid_review()
@@ -377,7 +438,7 @@ def dataset_feedback_for_turn(store: ArtifactStore, prior: StoredArtifact | None
         details = feedback.content
         # Historical decisions can identify the reviewed subset only through their audit record.
         native_feedback = native_decision or _identifies_python_review(artifacts, details)
-        if resolve_prior and native_feedback:
+        if native_feedback:
             reject_invalid = True
         if (
             feedback.id != feedback_id or feedback.status != "active"
@@ -397,23 +458,21 @@ def dataset_feedback_for_turn(store: ArtifactStore, prior: StoredArtifact | None
         or any(details.get(k) != identity[k] for k in ("dataset_id", "dataset_version", "plan_id", "plan_version"))
     ):
         return invalid_review()
-    if prior is None:
-        plan_id, plan_version = details.get("plan_id"), details.get("plan_version")
-        if not _valid_artifact_identity(plan_id, plan_version):
-            return invalid_review()
-        try:
-            reference = ArtifactRef(id=plan_id, kind="dataset_plan", version=plan_version)
-            if native_feedback:
-                prior = store.require_nhanes_reference(reference)
-                dataset_plan_from_artifact(prior)
-            else:
-                prior = store.require(reference)
-        except (KeyError, TypeError, ValueError):
-            return invalid_review()
-        if prior.status != "approved" or prior.provenance.get("thread_id", thread_id) != thread_id:
-            return invalid_review()
-    if (details.get("plan_id") != prior.id or type(details.get("plan_version")) is not int
-            or details["plan_version"] != prior.version
-            or not _has_pending_review_lineage(store, prior, feedback, python_review=native_feedback)):
+    plan_id, plan_version = details.get("plan_id"), details.get("plan_version")
+    if not _valid_artifact_identity(plan_id, plan_version):
         return invalid_review()
-    return feedback
+    try:
+        reference = ArtifactRef(id=plan_id, kind="dataset_plan", version=plan_version)
+        if native_feedback:
+            prior = store.require_nhanes_reference(reference)
+            dataset_plan_from_artifact(prior)
+        else:
+            prior = store.require(reference)
+    except (KeyError, TypeError, ValueError):
+        return invalid_review()
+    if prior.status != "approved" or prior.provenance.get("thread_id", thread_id) != thread_id:
+        return invalid_review()
+    state = _review_state(store, prior, feedback, python_review=native_feedback)
+    if state == "invalid":
+        return invalid_review()
+    return feedback if state == "pending" else None

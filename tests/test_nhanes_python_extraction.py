@@ -787,6 +787,7 @@ def test_review_approval_settles_all_rejected_pending_ancestors(tmp_path, monkey
     decide(ctx, child, action="approve")
     assert statuses(ctx) == ["superseded"] * len(ancestors) + ["active", "pending_review"]
     for ancestor in ancestors:
+        ctx.artifact_store.require_nhanes_review_closure(ctx.artifact_store.require(ancestor.id), thread_id=ctx.thread_id)
         with pytest.raises(ToolExecutionError, match="superseded"):
             decide(ctx, ancestor, action="approve")
     assert ctx.artifact_store.snapshot()["active_dataset_id"] == child.id
@@ -1317,3 +1318,60 @@ def test_native_only_python_approval_preserves_nonrecord_file_placeholder(restor
     assert result["files"][dataset.id] == file_placeholder
     assert result["datasets"][dataset.id]["status"] == "active"
     assert result["active_dataset_id"] == dataset.id
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_closed_native_review_allows_fresh_plan_but_cannot_authorize_edits(native_semantic_revision, replacement):
+    from dataclasses import replace
+    from epi_agent.plan_revisions import current_dataset_review_feedback
+    from epi_agent.protocol import ToolExecutionError
+    from test_nhanes_mcp_workflow import review
+
+    ctx, registry, prior, previous, feedback, plan, _ = native_semantic_revision
+    # Retain the current turn without a separate follow-up grant.
+    state = ctx.artifact_store.snapshot()
+    state["conversation_events"] = state["conversation_events"][-2:]
+    ctx = replace(ctx, artifact_store=StateArtifactStore(state))
+    target = previous
+    if replacement:
+        target = registry.invoke("nhanes-extract", {
+            "plan_id": prior.id, "plan_version": prior.version,
+            "predecessor_dataset_id": previous.id, "predecessor_dataset_version": previous.version,
+        }, context=ctx).artifacts[0]
+    assert current_dataset_review_feedback(ctx).id == feedback.id
+    args = {"dataset_id": target.id, "dataset_version": target.version}
+    if not replacement:
+        args.update(quality_report_id=feedback.content["quality_report_id"],
+                    quality_report_version=feedback.content["quality_report_version"])
+    review(ctx, registry, "dbrag-request_dataset_review", args, {"action": "approve"})
+    ctx = replace(ctx, artifact_store=StateArtifactStore(ctx.artifact_store.snapshot()))
+    assert current_dataset_review_feedback(ctx) is None
+    assert current_dataset_review_feedback(ctx, prior) is None
+    with pytest.raises(ToolExecutionError) as denied:
+        registry.invoke("dbrag-save_dataset_plan", {
+            "plan": plan, "prior_id": prior.id, "prior_version": prior.version,
+        }, context=ctx)
+    assert denied.value.code == "PLAN_REVISION_NOT_AUTHORIZED"
+    draft, = registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=ctx).artifacts
+    assert draft.id != prior.id
+    assert "nhanes_revision_feedback" not in ctx.artifact_store.require(draft).provenance
+    assert ctx.artifact_store.require(prior.id) == prior
+    assert ctx.artifact_store.require(target.id).status == "active"
+
+    # Neither a terminal status alone nor a different approval is proof of closure.
+    for damage in ("missing", "thread", "report", "link"):
+        snapshot = ctx.artifact_store.snapshot()
+        transitions = snapshot["datasets"][previous.id]["provenance"]["status_transitions"]
+        if damage == "missing":
+            transitions.clear()
+        elif damage == "thread":
+            transitions[-1]["thread_id"] = "another-thread"
+        elif damage == "report":
+            transitions[-1]["quality_report_version"] = True
+        else:
+            transitions[-1]["replacement_dataset_id"] = previous.id
+        broken = replace(ctx, artifact_store=StateArtifactStore(snapshot))
+        with pytest.raises(ToolExecutionError) as invalid:
+            registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=broken)
+        assert invalid.value.code == "PLAN_REVISION_REVIEW_INVALID"
+        assert broken.artifact_store.snapshot() == snapshot

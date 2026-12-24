@@ -11,8 +11,8 @@ def native_env(tmp_path):
 def mixed_catalog():
     from utils.model_availability import ModelAvailability
     from utils.model_runtime_profiles import MODEL_RUNTIME_PROFILES
-    native = MODEL_RUNTIME_PROFILES['gpt-5.6-terra']
-    bedrock = replace(native, model_id='bedrock:openai.gpt-5.6-terra', provider='bedrock',
+    native = MODEL_RUNTIME_PROFILES['gpt-6.1-terra']
+    bedrock = replace(native, model_id='bedrock:openai.gpt-6.1-terra', provider='bedrock',
         api_key_env='BEDROCK_API_KEY', bedrock_region='us-east-1',
-        remote_model_id='us.openai.gpt-5.6-terra')
+        remote_model_id='us.openai.gpt-6.1-terra')
     return ModelAvailability({bedrock.model_id: bedrock}, (bedrock.model_id,), bedrock.model_id, bedrock.model_id)

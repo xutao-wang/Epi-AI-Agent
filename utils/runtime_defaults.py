@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 
-DEFAULT_OPENAI_MODEL = "gpt-5.6-terra"
+DEFAULT_OPENAI_MODEL = "gpt-6.1-terra"
 
 DEFAULT_TEMPERATURE = 0.0
 

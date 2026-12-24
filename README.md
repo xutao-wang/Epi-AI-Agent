@@ -71,22 +71,6 @@ For a local vLLM server, run `python run_fastapi.py --reconfigure` and choose
 
 You need at least one API key or a local vLLM server to start the application.
 
-## Semantic search
-
-The default profile uses OpenAI text-embedding-3-large and `OPENAI_API_KEY`.
-If you separately install RePORT India Synthetic 0.5.0, set
-`BEDROCK_API_KEY` (or `AWS_BEARER_TOKEN_BEDROCK`) and select the Cohere profile
-in `.env` before restarting the app.
-
-```dotenv
-DB_RAG_EMBEDDING_PROFILE=bedrock-cohere-embed-v4
-```
-
-This profile calls Cohere Embed v4 in `us-east-1` and matches package indexes
-declaring `Bedrock/cohere-embed-v4-1536`. Searches fall back to lexical
-matching if the selected profile is unavailable or differs from a package's
-embedding identity.
-
 ## Python analyses
 
 Generated Python runs with your account's permissions and is not an
@@ -96,8 +80,3 @@ Analysis results are staged for your review.
 To add a Python package, update `requirements.txt`, stop the app, and run
 `uv pip install -r requirements.txt` before restarting. See
 [the execution policy](tools/python_execution_policy.md) for details.
-
-## Feedback
-
-Use the Feedback button to save a support request locally. Export saved requests
-with `python scripts/export_feedback.py --db <runtime-root>/feedback.sqlite3`.

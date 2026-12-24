@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   initialSelectedKeys,
   nextConceptIndex,
@@ -34,7 +34,12 @@ function columnLabel(column: {
   return `${column.table} · ${column.column}`;
 }
 
-export default function DbRagReview({
+export default function DbRagReview(props: Props) {
+  // Refetches recreate the group objects, even when the decision is unchanged.
+  return <PlanDraft key={props.interrupt.id} {...props} />;
+}
+
+function PlanDraft({
   disabled = false,
   interrupt,
   onDecision,
@@ -57,13 +62,6 @@ export default function DbRagReview({
   const [localMode, setLocalMode] = useState<ReviewMode>("step");
   const activeMode = reviewMode ?? localMode;
   const setMode = onReviewModeChange ?? setLocalMode;
-
-  useEffect(() => {
-    setConceptIndex(0);
-    setFeedback("");
-    setFeedbackError("");
-    setSelectedKeys(initialSelectedKeys(groups));
-  }, [groups, interrupt.id]);
 
   const approvedKeys = selectedKeysForApproval(selectedKeys);
   const currentGroup = groups[conceptIndex];

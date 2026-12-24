@@ -237,26 +237,9 @@ MODEL_RUNTIME_PROFILES = {
         routing_context_char_ceiling=262_144,
         output_usd_per_million=Decimal("15"),
     ),
-    "gpt-5.6-luna": ModelRuntimeProfile(
-        model_id="gpt-5.6-luna",
-        base_label="gpt-5.6-luna",
-        reasoning=ReasoningConfig(effort="low"),
-        supports_sampling_controls=False,
-        summary=(
-            "Fastest and lowest-cost tier for straightforward work."
-        ),
-        initial_output_tokens=8_192,
-        automatic_output_token_ceiling=16_384,
-        user_output_token_increment=8_192,
-        absolute_output_token_ceiling=24_576,
-        request_timeout_seconds=120,
-        workflow_timeout_seconds=300,
-        routing_context_char_ceiling=262_144,
-        output_usd_per_million=Decimal("1.20"),
-    ),
-    "gpt-5.6-terra": ModelRuntimeProfile(
-        model_id="gpt-5.6-terra",
-        base_label="gpt-5.6-terra",
+    "gpt-6.1-terra": ModelRuntimeProfile(
+        model_id="gpt-6.1-terra",
+        base_label="gpt-6.1-terra",
         reasoning=ReasoningConfig(effort="medium"),
         supports_sampling_controls=False,
         summary="Balanced tier for moderately complex analysis.",
@@ -267,11 +250,12 @@ MODEL_RUNTIME_PROFILES = {
         request_timeout_seconds=180,
         workflow_timeout_seconds=420,
         routing_context_char_ceiling=262_144,
-        output_usd_per_million=Decimal("12"),
+        context_window_tokens=1_050_000,
+        output_usd_per_million=Decimal("5"),
     ),
-    "gpt-5.6-sol": ModelRuntimeProfile(
-        model_id="gpt-5.6-sol",
-        base_label="gpt-5.6-sol",
+    "gpt-6.1-sol": ModelRuntimeProfile(
+        model_id="gpt-6.1-sol",
+        base_label="gpt-6.1-sol",
         reasoning=ReasoningConfig(effort="medium"),
         supports_sampling_controls=False,
         summary="Frontier-capability tier with balanced reasoning.",
@@ -282,7 +266,8 @@ MODEL_RUNTIME_PROFILES = {
         request_timeout_seconds=240,
         workflow_timeout_seconds=600,
         routing_context_char_ceiling=262_144,
-        output_usd_per_million=Decimal("30"),
+        context_window_tokens=1_050_000,
+        output_usd_per_million=Decimal("10"),
     ),
     "claude-opus-5": ModelRuntimeProfile(
         model_id="claude-opus-5",
@@ -338,25 +323,6 @@ MODEL_RUNTIME_PROFILES = {
         provider=PROVIDER_ANTHROPIC,
         api_key_env="ANTHROPIC_API_KEY",
         supports_mid_conversation_system=False,
-    ),
-}
-
-
-INTERNAL_MODEL_RUNTIME_PROFILES = {
-    "gpt5.6-Luna-Light": ModelRuntimeProfile(
-        model_id="gpt5.6-Luna-Light",
-        base_label="gpt5.6-Luna-Light",
-        reasoning=ReasoningConfig(effort="low"),
-        supports_sampling_controls=False,
-        summary="Lightweight model for automatic titles and dataset names.",
-        initial_output_tokens=8_192,
-        automatic_output_token_ceiling=16_384,
-        user_output_token_increment=8_192,
-        absolute_output_token_ceiling=24_576,
-        request_timeout_seconds=120,
-        workflow_timeout_seconds=300,
-        routing_context_char_ceiling=262_144,
-        output_usd_per_million=Decimal("1.20"),
     ),
 }
 
@@ -786,7 +752,6 @@ def load_custom_model_profiles(
         if (
             entry.id in profiles
             or entry.id in MODEL_RUNTIME_PROFILES
-            or entry.id in INTERNAL_MODEL_RUNTIME_PROFILES
         ):
             raise ValueError(
                 f"Custom model id {entry.id!r} duplicates an existing model."
@@ -884,7 +849,6 @@ def model_runtime_profile(model_id: str) -> ModelRuntimeProfile:
     normalized = str(model_id or "").strip()
     profile = (
         MODEL_RUNTIME_PROFILES.get(normalized)
-        or INTERNAL_MODEL_RUNTIME_PROFILES.get(normalized)
         or _custom_profiles().get(normalized)
     )
     if profile is not None:

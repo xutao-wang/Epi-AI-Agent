@@ -15,7 +15,7 @@ import time
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = "bedrock:openai.gpt-5.6-terra"
+MODEL = "bedrock:openai.gpt-6.1-terra"
 QUESTION_LABEL = "Ask a question about your dataset!"
 ASSISTANT = ".message-bounded.message-assistant"
 WATCHDOG_SECONDS = 288
@@ -129,7 +129,7 @@ def verify_usage(state):
     usage = state.get("agent_usage") or {}
     assert state.get("model_name") == MODEL and usage.get("provider") == "bedrock", "Expected Bedrock Terra"
     assert (usage.get("input_tokens") or 0) > 0 and (usage.get("output_tokens") or 0) > 0, "Missing provider token usage"
-    assert "openai.gpt-5.6-terra" in (usage.get("served_model_id") or ""), "Unexpected served model"
+    assert "openai.gpt-6.1-terra" in (usage.get("served_model_id") or ""), "Unexpected served model"
     return usage
 
 

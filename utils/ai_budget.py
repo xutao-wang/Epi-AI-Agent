@@ -151,6 +151,19 @@ class ModelPrice:
                 output_tokens * self.output_usd_per_million) / MICRODOLLARS
 
 
+def reviewed_bedrock_route(profile) -> bool:
+    """Limit regional price exceptions to exact, reviewed inference targets."""
+    from utils.bedrock import KIMI_PRO, OPUS_55
+
+    if profile.provider != "bedrock":
+        return False
+    served = profile.served_model_id
+    base = served.removeprefix("us.")
+    if base in {KIMI_PRO, OPUS_55} and served != "us." + base:
+        return False
+    return profile.bedrock_region == "us-east-1"
+
+
 @dataclass(frozen=True)
 class BudgetPolicy:
     daily_limit_usd: Decimal
@@ -162,8 +175,7 @@ class BudgetPolicy:
         # Only reviewed native and geographic US targets. Arbitrary inference
         # profiles, provisioned routes, and other regions need a price review.
         base = served.removeprefix("us.")
-        if (profile.provider != "bedrock" or profile.bedrock_region != "us-east-1"
-                or served not in {base, "us." + base} or base not in self.models):
+        if not reviewed_bedrock_route(profile) or base not in self.models:
             raise BudgetUnavailable("This model route has no reviewed daily-budget price")
         return self.models[base]
 

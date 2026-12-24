@@ -597,6 +597,7 @@ describe("apiClient", () => {
       "http://127.0.0.1:8000/api/threads/thread-1/interrupts/interrupt-1/resume",
       {
         method: "POST",
+        signal: expect.any(AbortSignal),
         headers: expect.any(Headers),
         body: JSON.stringify({ action: "cancel" }),
       },

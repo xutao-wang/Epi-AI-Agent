@@ -42,6 +42,13 @@ describe("ModelOutputLimit", () => {
     expect(screen.queryByText(/switch model/i)).not.toBeInTheDocument();
   });
 
+  it("uses the replacement’s continuation terms instead of an obsolete estimate", () => {
+    render(<ModelOutputLimit disabled={false} interrupt={interrupt} onResume={vi.fn()}
+      replacement={{ label: "New model", user_output_token_increment: 10000, incremental_output_cost: "$0.35" }} />);
+    expect(screen.getByText(/10,000 tokens/)).toHaveTextContent("$0.35");
+    expect(screen.queryByText(/0\.75/)).toBeNull();
+  });
+
   it("disables both decisions while a resume is in flight", () => {
     render(
       <ModelOutputLimit

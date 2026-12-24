@@ -405,6 +405,24 @@ def test_same_turn_plan_revision_remains_blocked(runtime):
     _assert_unauthorized(context, prior)
 
 
+def test_unauthorized_revision_exposes_approved_identity_and_useful_recovery(runtime):
+    context, prior = _original_turn(runtime)
+    before = context.artifact_store.snapshot()
+
+    with pytest.raises(ToolExecutionError) as rejected:
+        _propose(context, prior)
+
+    error = rejected.value
+    assert error.code == "PLAN_REVISION_NOT_AUTHORIZED" and error.recoverable
+    assert context.artifact_store.snapshot() == before
+    assert error.details["approved_plan"] == asdict(prior)
+    assert "unchanged" in str(error)
+    assert "SQL" not in str(error)
+    instruction = error.details["instruction"]
+    for detail in ("mismatch", "requested answer", "available", "human-authorized"):
+        assert detail in instruction
+
+
 def _clarified_revision(context, *, answer="Include sex this time.", turn_hash="b918941fac475a0e"):
     return _record_event(context, build_clarification_exchange_event(
         actor="epi_agent", user_turn_hash=turn_hash, interrupt_id="change-request",
