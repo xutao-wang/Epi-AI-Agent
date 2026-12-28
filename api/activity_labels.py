@@ -33,6 +33,7 @@ _LABELS = {
     "dbrag-profile_relationship": ToolActivityLabels(
         "Checking table relationships"
     ),
+    "dbrag-save_simple_dataset_plan": ToolActivityLabels("Saving the dataset plan"),
     "dbrag-save_dataset_plan": ToolActivityLabels("Saving the dataset plan"),
     "dbrag-validate_dataset_plan": ToolActivityLabels(
         "Validating the dataset plan"

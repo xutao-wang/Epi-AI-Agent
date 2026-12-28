@@ -210,6 +210,7 @@ def test_mixed_study_routing_context_exposes_bound_providers(tmp_path, installed
     assert nhanes["sources"] == expected_sources
     assert entries[private.study_id] == {
         "study_id": private.study_id,
+        "package_version": private.package_version,
         "label": private.manifest.label,
         "overview_available": True,
         "overview": private_overview,
@@ -254,7 +255,7 @@ def test_mcp_only_application_loads_metadata_before_data_validation(tmp_path, in
         "REPORT_AGENT_TITLE_MODEL": "gpt-5.4",
     }
     monkeypatch.setattr(OpenAIEmbeddingFunction, "embed_query", lambda *_args: [[0.0] * 3072])
-    monkeypatch.setattr(app_module, "resolve_db_rag_reranker_model", lambda: None)
+    monkeypatch.setattr(app_module, "resolve_db_rag_reranker_model", lambda environ: None)
     monkeypatch.setattr(app_module, "build_openai_llm", lambda **_kwargs: "llm")
     monkeypatch.setattr(app_module, "build_graph", lambda _llm, *, studies, **_kwargs: studies)
 

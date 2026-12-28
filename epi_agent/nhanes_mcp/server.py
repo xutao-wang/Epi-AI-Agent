@@ -134,6 +134,39 @@ def table_codebook(cycle: str, table: str) -> dict:
             "canonical_url": catalog._urls(table, cycle, "htm")[0], "upstream": UPSTREAM}
 
 
+def _search_identifiers(terms: set[str]) -> set[str]:
+    """Rank only actual listing entries. Early CDC weight labels omit 'weight'."""
+    if terms in ({"body", "weight"}, {"measured", "weight"}, {"body", "weight", "kg"}):
+        return {"bmxwt"}
+    preferred = set()
+    if terms & {"strata", "stratum", "stratification"}:
+        preferred.add("sdmvstra")
+    if terms & {"psu", "psus"} or ({"primary", "sampling"} <= terms and terms & {"unit", "units"}):
+        preferred.add("sdmvpsu")
+    if not terms & {"weight", "weights", "weighting"}:
+        return preferred
+    # Leave specific subsample weights to label ranking. Mixed probes sometimes
+    # include age, sex and design variables in a single demographics search.
+    exam = terms & {"mec", "exam", "examination"}
+    interview = "interview" in terms
+    qualifiers = {"survey", "sample", "sampling", "full", "final", "interview", "exam", "examination", "mec"}
+    modifiers = {"weight", "weights", "weighting", "2", "4", "year", "years", "two", "four",
+                 "strata", "stratum", "psu", "psus", "age", "sex", "gender", "demographics"}
+    if terms - (qualifiers | modifiers) or not terms & qualifiers:
+        return preferred
+    families = {"wtmec", "wtint"}
+    if exam and not interview:
+        families = {"wtmec"}
+    elif interview and not exam:
+        families = {"wtint"}
+    suffixes = {"2yr", "4yr", "prp"}
+    if terms & {"4", "four"}:
+        suffixes = {"4yr"}
+    elif terms & {"2", "two"}:
+        suffixes = {"2yr"}
+    return preferred | {family + suffix for family in families for suffix in suffixes}
+
+
 @server.tool()
 def search_variables(cycle: str, queries: list[str], limit: int = 8) -> dict:
     """Search public CDC variable listings across all NHANES components."""
@@ -152,16 +185,22 @@ def search_variables(cycle: str, queries: list[str], limit: int = 8) -> dict:
     hits = {}
     for query in queries:
         terms = set(re.findall(r"[a-z0-9_]+", query.lower()))
+        preferred = _search_identifiers(terms)
+        prefix = query.strip().lower()
+        partial = bool(re.fullmatch(r"[a-z][a-z0-9_]{2,39}", prefix))
         ranked = []
         for row in rows:
             variable = row["column"].lower()
             label = row["label"].lower()
             words = set(re.findall(r"[a-z0-9_]+", label))
-            score = (20 * (variable in terms) + 8 * (query.lower() in label) + 4 * len(terms & words)
+            score = (8 * (query.lower() in label) + 4 * len(terms & words)
                      + len(terms & set(re.findall(r"[a-z0-9_]+", row["description"].lower()))))
-            if score:
-                ranked.append((score, row))
-        hits[query] = [row for _, row in sorted(ranked, key=lambda hit: -hit[0])[:limit]]
+            priority = 3 if variable in terms else 2 if variable in preferred else 0
+            if not priority and partial and variable.startswith(prefix):
+                priority = 1
+            if priority or score:
+                ranked.append(((priority, score), row))
+        hits[query] = [row for _, row in sorted(ranked, key=lambda hit: hit[0], reverse=True)[:limit]]
     return {"cycle": cycle, "hits": hits}
 
 

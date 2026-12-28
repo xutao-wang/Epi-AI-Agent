@@ -690,7 +690,15 @@ def test_new_draft_must_be_reviewed_after_reading_its_predecessor(runtime, evide
     prior_plan = context.artifact_store.require(prior)
     context = _record_original_response(context)
     state = start_user_turn("Include sex this time.", "current", {"artifacts": context.artifact_store.snapshot()})
-    arguments = _proposal_arguments(context, prior)
+    # The predecessor remains a stored DatasetPlan. Live revisions must use the current tool schema.
+    arguments = {
+        "prior_id": prior.id, "prior_version": prior.version,
+        "plan": {
+            "study_id": "study", "goal": "Include sex in the dataset",
+            "tables": [{"names": ["participants"], "columns": ["id", "age", "sex"],
+                        "identifiers": ["id"], "join": "anchor"}],
+        },
+    }
 
     def returned(call_id):
         message = next(m for m in reversed(model.requests[-1]) if isinstance(m, ToolMessage) and m.tool_call_id == call_id)

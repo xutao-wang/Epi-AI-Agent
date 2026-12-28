@@ -281,6 +281,9 @@ export default function AnalysisResultReview({
         <span className="analysis-result-status">Pending review</span>
       </header>
 
+      {view.specification.code_truncated === true ? (
+        <p role="alert">Only part of the code is shown. Copy code includes only the visible portion.</p>
+      ) : null}
       {code ? (
         <ResultSection
           action={

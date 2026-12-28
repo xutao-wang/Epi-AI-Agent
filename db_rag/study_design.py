@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 
-_CANONICAL_FILENAME = "report.study-design.json"
+_DESIGN_SUFFIX = ".study-design.json"
 
 
 class StudyPopulation(BaseModel):
@@ -30,11 +29,7 @@ class StudyRelationship(BaseModel):
     to_population: str = Field(alias="to", min_length=1)
     description: str = Field(min_length=1)
 
-class StudyPopulations(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    index_case: StudyPopulation
-    household_contact: StudyPopulation
+StudyPopulations = dict[str, StudyPopulation]
 
 
 class StudyDesignDocument(BaseModel):
@@ -49,8 +44,8 @@ class StudyDesignDocument(BaseModel):
     study_id: str = Field(min_length=1)
     label: str = Field(min_length=1)
     study_purpose: str = Field(min_length=1)
-    populations: StudyPopulations
-    relationships: tuple[StudyRelationship, ...] = Field(min_length=1)
+    populations: StudyPopulations = Field(min_length=1)
+    relationships: tuple[StudyRelationship, ...] = ()
     authoritative_for: tuple[str, ...] = Field(min_length=1)
     enrollment_criteria: tuple[str, ...] = ()
     follow_up_timepoints: tuple[str, ...] = ()
@@ -62,7 +57,7 @@ class StudyDesignDocument(BaseModel):
 
     @model_validator(mode="after")
     def validate_relationship_populations(self) -> "StudyDesignDocument":
-        known_populations = {"index_case", "household_contact"}
+        known_populations = self.populations.keys()
         if any(
             relationship.from_population not in known_populations
             or relationship.to_population not in known_populations
@@ -80,7 +75,10 @@ class LocalStudyDesign:
     @classmethod
     def from_root(cls, root: Path) -> "LocalStudyDesign":
         resolved = Path(root).expanduser().resolve()
-        return cls.from_path(resolved / _CANONICAL_FILENAME)
+        files = [p for p in resolved.glob("*" + _DESIGN_SUFFIX) if p.is_file() and not p.is_symlink()]
+        if len(files) != 1:
+            raise ValueError(f"Study design path must contain one design document: {resolved}")
+        return cls.from_path(files[0])
 
     @classmethod
     def from_path(cls, path: Path) -> "LocalStudyDesign":
@@ -107,7 +105,10 @@ class LocalStudyDesign:
         return self._document
 
     def render_context(self) -> str:
-        populations = self._document.populations
+        populations = " ".join(
+            f"{p.canonical_label} ({', '.join(p.aliases)}): {p.definition}"
+            for p in self._document.populations.values()
+        )
         relationships = " ".join(
             relationship.description
             for relationship in self._document.relationships
@@ -117,12 +118,7 @@ class LocalStudyDesign:
             "Authoritative study design for the active study "
             f"{self._document.label} ({self._document.study_id}): "
             f"{self._document.study_purpose} "
-            f"Cohort A / {populations.index_case.canonical_label} "
-            f"({', '.join(populations.index_case.aliases)}): "
-            f"{populations.index_case.definition} "
-            f"Cohort B / {populations.household_contact.canonical_label} "
-            f"({', '.join(populations.household_contact.aliases)}): "
-            f"{populations.household_contact.definition} "
+            f"{populations} "
             f"Relationship: {relationships} "
             f"Use this design as authoritative for: {authoritative_for}."
         )

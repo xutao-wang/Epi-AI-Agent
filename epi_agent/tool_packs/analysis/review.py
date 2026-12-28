@@ -150,11 +150,14 @@ def _bounded_specification(run: AnalysisRun) -> dict[str, Any]:
         for key, value in run.specification.items()
         if key in _SPECIFICATION_KEYS
     }
-    code = specification.get("code")
+    # Bound the metadata separately. A second pass over code would apply the
+    # 8,000-character text limit and charge JSON escaping to the metadata budget.
+    code = specification.pop("code", None)
+    bounded = _bounded_mapping(specification)
     if isinstance(code, str):
-        specification["code"] = _sanitize_json(code, code=True)
-        specification["code_truncated"] = len(code) > _MAX_CODE_CHARS
-    return _bounded_mapping(specification)
+        bounded["code"] = _sanitize_json(code, code=True)
+        bounded["code_truncated"] = len(code) > _MAX_CODE_CHARS
+    return bounded
 
 
 def _bounded_runtime(run: AnalysisRun) -> dict[str, Any]:

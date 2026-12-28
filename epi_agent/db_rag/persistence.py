@@ -53,14 +53,11 @@ def _string_list(values: Any) -> list[str]:
 
 def _normalize_population_scope(value: Any) -> dict[str, Any]:
     raw = dict(value) if isinstance(value, dict) else {}
-    population = str(raw.get("population") or "").strip().lower() or None
-    if population not in {
-        "index_case",
-        "household_contact",
-        "unclear",
-        "not_applicable",
-    }:
+    population = raw.get("population")
+    if not isinstance(population, str) or not population.strip() or len(population) > 128:
         population = "not_applicable"
+    else:
+        population = population.strip()
     try:
         confidence = float(raw.get("confidence", 0.0) or 0.0)
     except (TypeError, ValueError):

@@ -20,6 +20,7 @@ import httpx
 
 from utils.ai_budget import BudgetLedger
 from utils.conversation_cost import ConversationCostTracker
+from utils.runtime_defaults import MAX_MODEL_TOOL_MESSAGE_CHARS
 
 
 SEARCH_MODEL_ID = 'agentcore:web-search.v1'
@@ -95,7 +96,6 @@ class AgentCoreWebSearch:
                     result['published_at'] = row['publishedAt']
                 results.append(result)
             result = {'provider': 'amazon-bedrock-agentcore', 'query': query, 'results': results}
-            # ToolResult limits model-visible messages to 12,000 characters.
             # Bound extracts here so truncation cannot cut off citation URLs
             # or turn the serialized search result into incomplete JSON.
             def observation_size():
@@ -105,7 +105,7 @@ class AgentCoreWebSearch:
                 return len(json.dumps({'artifacts': [], 'message': message}, ensure_ascii=True,
                                       separators=(',', ':'), sort_keys=True))
 
-            while results and observation_size() > 11_000:
+            while results and observation_size() > MAX_MODEL_TOOL_MESSAGE_CHARS:
                 longest = max(results, key=lambda item: len(item['content']))
                 if len(longest['content']) > 100:
                     longest['content'] = longest['content'][:len(longest['content']) // 2]

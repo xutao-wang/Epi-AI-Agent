@@ -16,6 +16,7 @@ from epi_agent.studies import StudyBundle, StudyRegistry
 from epi_agent.tool_packs.general.clarification import RequestClarificationTool
 from graph.conversation_events import append_conversation_event, build_user_event
 from utils.artifact_publication import is_published_artifact
+from utils.runtime_defaults import MAX_MODEL_TOOL_MESSAGE_CHARS
 
 
 class Catalog:
@@ -131,9 +132,19 @@ def test_new_request_requires_fresh_assessment_can_return_to_prior_study(ctx):
     assert fresh.content["request_key"] != original.content["request_key"]
 
 
-def test_table_page_chain_and_unread_definition_fragments(ctx):
+def test_table_definition_above_old_limit_can_be_used_without_continuation(ctx):
     table = {k: v for k, v in field().items() if k != "column"}
     ctx.studies.require("alpha").catalog.width = 2000
+    result = call(ctx, "dbrag-inspect_table", table_ref=table, limit=1, offset=0)
+    assert "column_x" * 2000 in result.message
+    assert json.loads(result.message)["definitions_complete"]
+    item = assess(ctx, claim("Exposure", "available", [asdict(result.artifacts[0])], [field()]))
+    assert item.content["requirements"][0]["status"] == "available"
+
+
+def test_table_page_chain_and_unread_definition_fragments(ctx):
+    table = {k: v for k, v in field().items() if k != "column"}
+    ctx.studies.require("alpha").catalog.width = MAX_MODEL_TOOL_MESSAGE_CHARS // len("column_x") + 1
     args = dict(table_ref=table, limit=2, offset=0)
     result = call(ctx, "dbrag-inspect_table", **args)
     ref = asdict(result.artifacts[0])

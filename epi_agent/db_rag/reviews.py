@@ -91,7 +91,6 @@ def _safe_filter_value(value: Any) -> Any:
 
 
 def _review_filters(plan: DatasetPlan) -> list[dict[str, Any]]:
-    presented: list[dict[str, Any]] = []
     source_ids = {
         str(field.source or "").strip()
         for field in [
@@ -104,7 +103,12 @@ def _review_filters(plan: DatasetPlan) -> list[dict[str, Any]]:
         default_source = next(iter(source_ids))
     else:
         default_source = ""
-    for value in plan.filters:
+    return _present_filters(plan.filters, default_source)
+
+
+def _present_filters(filters: list[dict[str, Any]], default_source: str) -> list[dict[str, Any]]:
+    presented: list[dict[str, Any]] = []
+    for value in filters:
         item: dict[str, Any] = {}
         for key in ("description", "predicate"):
             raw_text = value.get(key)
@@ -149,6 +153,18 @@ def _review_filters(plan: DatasetPlan) -> list[dict[str, Any]]:
             item["value_constraints"] = constraints
         presented.append(item)
     return presented
+
+
+def _review_reductions(plan: DatasetPlan) -> list[dict[str, Any]]:
+    # These conditions select records within a group, not the study population.
+    # Keep free-form filter data behind the same allowlist as the main filters.
+    return [
+        {
+            **rule.model_dump(mode="json", exclude={"filters"}, exclude_none=True),
+            "filters": _present_filters(rule.filters, rule.source),
+        }
+        for rule in plan.reductions
+    ]
 
 
 def _review_payload(
@@ -254,26 +270,21 @@ def _plan_review_view(
     plan_id: str,
     version: int,
 ) -> dict[str, Any]:
-    from epi_agent.nhanes_mcp import cycles
-    from epi_agent.nhanes_mcp.provider import source_for_plan
-    from epi_agent.nhanes_mcp.workflow import require_source
+    from epi_agent.optional_provider import source_for_plan
 
     study = require_context_study(context, plan.study_id)
     source = source_for_plan(study, plan)
-    descriptions = {}
-    selected_cycles = []
-    technical_details = ""
-    if plan.source_codebooks:
-        source = source or require_source(study)
-        _, resolved = cycles.bind(plan, context, source)
-        descriptions = _nhanes_field_descriptions(source.source_id, resolved)
-        technical_details = _nhanes_review_details(
-            plan, context, source=source, books=resolved[0][3],
-        )
     if source is not None:
-        selected_cycles = [mapping.cycle for mapping in plan.cycle_mappings] or [source.cycle]
+        from epi_agent.nhanes_mcp.review import review_context
+
+        descriptions, selected_cycles, technical_details, warnings = review_context(plan, context, source)
     else:
+        if plan.source_codebooks or plan.cycle_mappings or plan.pool_derivations:
+            raise ToolExecutionError(
+                "PLAN_PROVIDER_UNAVAILABLE", "The reviewed provider is unavailable.", recoverable=True,
+            )
         descriptions = _catalog_field_descriptions(plan, study.catalog)
+        selected_cycles, technical_details, warnings = [], "", []
 
     display = _review_payload(
         plan,
@@ -305,8 +316,10 @@ def _plan_review_view(
             {
                 "dataset_title": deterministic_dataset_name(goal_text=plan.goal),
                 "goal": plan.goal,
+                "row_definition": plan.row_definition,
+                "reductions": _review_reductions(plan),
                 "cycles": selected_cycles,
-                "warnings": cycles.pooling_warnings(plan),
+                "warnings": warnings,
                 "technical_details": technical_details,
                 "concept_groups": groups,
                 "selected_fields": selected_fields,
@@ -330,69 +343,6 @@ def _catalog_field_descriptions(plan, catalog):
             metadata = field_metadata(*key) or {}
             descriptions[key] = str(metadata.get("description") or "").strip()
     return descriptions
-
-
-def _nhanes_field_descriptions(source_id, resolved):
-    by_field = {}
-    for cycle, _, _, books in resolved:
-        for table, book in books.items():
-            for column, entry in book["fields"].items():
-                label = (entry.get("label") or "").strip()
-                question = (entry.get("question") or "").strip()
-                description = label or (question if len(question) <= 180 else "")
-                by_field.setdefault((source_id, table, column), []).append((cycle, description))
-
-    descriptions = {}
-    for field, entries in by_field.items():
-        label = entries[0][1]
-        if len(entries) == len(resolved) and all(text == label for _, text in entries):
-            descriptions[field] = label
-        else:
-            descriptions[field] = " · ".join(f"{cycle}: {text}" for cycle, text in entries if text)
-    return descriptions
-
-
-def _nhanes_review_details(plan, context, *, source=None, books=None):
-    if not plan.source_codebooks:
-        return ""
-    from epi_agent.nhanes_mcp.transform import filters_sql
-
-    if books is None:
-        from epi_agent.nhanes_mcp.workflow import bind_codebooks, require_source
-
-        source = require_source(require_context_study(context, plan.study_id))
-        _, books = bind_codebooks(plan, context, source)
-    lines = [f"CDC NHANES {source.cycle} via Black Swan MCP. One row per participant."]
-    if plan.cycle_mappings:
-        from epi_agent.nhanes_mcp.cycles import pooling_warnings
-        lines = ["Stack the following releases after preparing each independently. Output grain is CYCLE and the selected participant ID."]
-        for mapping in plan.cycle_mappings:
-            for logical, physical in mapping.tables.items():
-                names = ", ".join(f"{name} = {field}" for name, field in physical.columns.items())
-                lines.append(f"{mapping.cycle} {logical} uses {physical.table} ({names}). {physical.compatibility}")
-        for d in plan.pool_derivations:
-            if d.kind == "scaled_weight":
-                lines.append(f"Retain {d.input_column} and calculate {d.output_column} using release multipliers {d.factors}.")
-            else:
-                lines.append(f"Retain {d.input_column} and form {d.output_column} from CYCLE and the original stratum.")
-        lines.extend(pooling_warnings(plan))
-    for op in plan.operations:
-        if op.name.lower() == "join":
-            if op.join_type == "left":
-                lines.append(f"Keep all rows from {op.left_table} when linking {op.right_table} by SEQN.")
-            else:
-                lines.append(f"Require matching SEQN in {op.left_table} and {op.right_table}.")
-    for reduction in plan.reductions:
-        if reduction.strategy == "any_match":
-            condition, _ = filters_sql(reduction.filters, source.source_id, books)
-            lines.append(f"{reduction.table}: mark 1 when any record matches {condition}; mark 0 when records exist but none match. A missing comparison that does not evaluate true adds no match. A participant kept by a left join with no source record has a missing indicator.")
-        else:
-            for agg in reduction.aggregates:
-                lines.append(f"Use the per-participant {agg.function} of {agg.field.table}.{agg.field.column}.")
-    if plan.filters:
-        condition, _ = filters_sql(plan.filters, source.source_id, books)
-        lines.append(f"Include participants meeting {condition}.")
-    return "\n" + " ".join(lines)
 
 
 def _operation_name(operation: dict[str, Any]) -> str:
@@ -465,7 +415,10 @@ def _profile_key_pairs(profile: dict[str, Any]) -> list[tuple[str, str]]:
 def _matching_profile(
     operation: dict[str, Any],
     context: ToolContext,
+    study: Any,
 ) -> dict[str, Any] | None:
+    from epi_agent.db_rag.tools import _relationship_is_current
+
     artifact_id = str(
         operation.get("relationship_artifact_id") or ""
     ).strip()
@@ -483,6 +436,8 @@ def _matching_profile(
     except (KeyError, ValueError):
         return None
 
+    if not _relationship_is_current(artifact, study, operation.get("source")):
+        return None
     left_table = str(operation.get("left_table") or "").strip()
     right_table = str(operation.get("right_table") or "").strip()
     key_pairs = _operation_key_pairs(operation)
@@ -619,7 +574,7 @@ def _data_linkage_payload(
                 ),
             )
         )
-        profile = _matching_profile(operation, context)
+        profile = _matching_profile(operation, context, study)
         if profile:
             left_cardinality = str(
                 profile.get("left_cardinality") or ""
@@ -653,8 +608,10 @@ def _data_linkage_payload(
             )
         relationships.append(relationship)
     if plan.source_codebooks:
+        from epi_agent.nhanes_mcp.review import LINKAGE_LABEL
+
         for relationship in relationships:
-            relationship["evidence_label"] = "CDC codebook participant key"
+            relationship["evidence_label"] = LINKAGE_LABEL
         return {"relationships": relationships}
     try:
         from epi_agent.db_rag.tools import _verified_join_paths
@@ -939,6 +896,7 @@ class RequestDatasetPlanReviewTool:
                     prior_version=version,
                     provenance={
                         "study_id": candidate.study_id,
+                        "package_version": context.studies.require(candidate.study_id).package_version,
                         "thread_id": context.thread_id,
                         "producer": "dbrag-request_dataset_plan_review",
                         "review_action": "approve_selected_plan",
@@ -1008,6 +966,7 @@ class RequestDatasetPlanReviewTool:
             prior_version=version,
             provenance={
                 "study_id": candidate.study_id,
+                "package_version": context.studies.require(candidate.study_id).package_version,
                 "thread_id": context.thread_id,
                 "producer": "dbrag-request_dataset_plan_review",
                 "review_action": "revise",
@@ -1140,7 +1099,7 @@ class RequestDatasetReviewTool:
         arguments: dict[str, Any],
         context: ToolContext,
     ) -> ToolResult:
-        from epi_agent.db_rag.tools import _require_artifact
+        from epi_agent.db_rag.tools import _require_artifact, _require_plan_study
 
         dataset_id, version = arguments["dataset_id"], arguments["dataset_version"]
         try:
@@ -1246,6 +1205,7 @@ class RequestDatasetReviewTool:
                 "the same study.",
                 recoverable=True,
             )
+        _require_plan_study(context, plan, stored=plan_artifact)
         payload = {
             "type": "dataset_review",
             "artifact": {

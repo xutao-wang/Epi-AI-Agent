@@ -4,7 +4,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from epi_agent.agent import build_general_system_prompt
-from epi_agent.artifacts import NhanesCycleMapping
+from epi_agent.db_rag.simple_plan import SimpleSaveArguments
 from epi_agent.db_rag.tools import build_db_rag_tool_registry
 from epi_agent.protocol import ToolExecutionError
 from epi_agent.registry import _safe_expected_schema
@@ -91,10 +91,8 @@ def test_invalid_outer_arguments():
 
 def test_example_is_complete_and_nhanes_only():
     prompt = build_general_system_prompt(include_db_rag=True, include_nhanes=True)
-    example = next(line for line in prompt.splitlines() if line.startswith('{"cycle_mappings":'))
+    example = next(line for line in prompt.splitlines() if line.startswith('{"plan": {"study_id": "nhanes-multi-cycle"'))
     assert example not in build_general_system_prompt(include_db_rag=True)
-    mappings = [NhanesCycleMapping.model_validate(m) for m in json.loads(example)["cycle_mappings"]]
-    assert len({m.cycle for m in mappings}) == len(mappings) == 2
-    for m in mappings:
-        assert set(m.tables) == {"demographics"}
-        assert m.tables["demographics"].columns == {"SEQN": "SEQN"}
+    plan = SimpleSaveArguments.model_validate_json(example).plan
+    assert plan.cycles == ["2015-2016", "2017-2018"]
+    assert [t.names for t in plan.tables] == [["DEMO_I", "DEMO_J"], ["BMX_I", "BMX_J"]]

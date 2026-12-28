@@ -51,7 +51,8 @@ def test_one_release_pooling_error_offers_physical_repair_without_adding_cycles(
     assert error.details['study_id'] == 'nhanes-' + cycle
     assert error.details['source_id'] == 'blackswan-' + cycle
     instruction = error.details['instruction']
-    assert all(word in instruction for word in ('physical', 'cycle_mappings', 'pool_derivations'))
+    assert all(word in instruction for word in ('physical', 'plan.cycles', 'names', 'pool_derivations'))
+    assert not any(word in instruction for word in ('concepts', 'required_fields', 'cycle_mappings'))
     assert 'Do not add releases' in instruction and 'Preserve the requested' in instruction
     assert raw == original and ctx.artifact_store.snapshot() == before and not exports
 
@@ -80,7 +81,16 @@ def test_single_source_context_states_catalog_coverage_and_physical_route(tmp_pa
     rendered = source.render_context()
     assert releases()[cycle].get('label', cycle) in rendered
     assert 'single release' in rendered and 'physical' in rendered
-    assert 'cycle_mappings' in rendered
+    assert 'plan.cycles' in rendered and 'cycle_mappings' not in rendered
+
+
+def test_pooled_overview_uses_the_advertised_planning_fields(tmp_path):
+    from epi_agent.tool_packs.studies.context import render_installed_study_context
+    ctx = context(tmp_path, '2003-2004,2005-2006')
+    prompt = render_installed_study_context(ctx.studies)
+    assert 'cycle_mappings' not in prompt
+    overview = ctx.studies.require('nhanes-multi-cycle').study_overview.render_context()
+    assert all(field in overview for field in ('plan.cycles', 'names', 'columns', 'compatibility', 'column_map'))
 
 
 def test_agent_prompt_distinguishes_complete_releases_and_calendar_subsets():

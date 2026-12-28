@@ -92,7 +92,7 @@ def predicates(filters, source, books, *, only_table=None, frame="joined"):
         constraints = item.get("value_constraints") or []
         if raw := item.get("predicate"):
             if not declared or constraints or len(raw) > 4000:
-                reject("Supply a bounded canonical predicate and its exact referenced_columns")
+                reject("Supply a bounded predicate with exact references in plan.predicates")
             try:
                 trees = parse(raw, dialect="duckdb")
             except ParseError:
@@ -102,10 +102,10 @@ def predicates(filters, source, books, *, only_table=None, frame="joined"):
             used = set()
             expressions.append(canonical(trees[0], declared, used))
             if used != declared:
-                reject("Canonical filter referenced_columns must exactly match all predicate fields")
+                reject("In plan.predicates, references must list exactly the fields used by the predicate")
             continue
         if not constraints or (declared and declared != {reference(v) for v in constraints}):
-            reject("Give every filter explicit value_constraints matching the referenced columns")
+            reject("Specify each condition in table filters with its column, operator and applicable value")
         for constraint in constraints:
             if set(constraint) - {"source","table","column","operator","value","values"}:
                 reject("Unsupported value constraint fields")

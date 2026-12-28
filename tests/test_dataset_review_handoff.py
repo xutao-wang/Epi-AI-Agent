@@ -6,6 +6,7 @@ from langgraph.types import Command
 
 from epi_agent.db_rag.tools import build_db_rag_tool_registry
 from epi_agent.protocol import ToolExecutionError
+from epi_agent.studies import StudyRegistry
 from epi_agent.artifacts import StateArtifactStore
 from dataclasses import replace
 from test_review_output_selection import runtime
@@ -50,6 +51,18 @@ def test_review_uses_unique_exact_report_and_still_requires_approval(runtime, re
     assert payload["view"]["provenance"]["quality_report"] == {"id": report.id, "version": report.version}
     graph.invoke(Command(resume={"action": "approve"}), config)
     assert context.artifact_store.require(dataset).status == "active"
+
+
+def test_review_cannot_activate_another_studys_inspected_dataset(runtime):
+    context, registry, dataset, _ = inspected(runtime)
+    other = replace(context.studies.require("study"), study_id="other")
+    scoped = replace(context, studies=StudyRegistry([other]),
+                     revision_studies=StudyRegistry([context.studies.require("study"), other]))
+    graph, config = review_graph(scoped, registry, {"dataset_id": dataset.id, "dataset_version": dataset.version})
+    with pytest.raises(ToolExecutionError) as error:
+        graph.invoke({}, config)
+    assert error.value.code == "PLAN_STUDY_UNAVAILABLE"
+    assert context.artifact_store.require(dataset).status == "pending_review"
 
 
 def test_review_does_not_choose_between_multiple_exact_reports(runtime):

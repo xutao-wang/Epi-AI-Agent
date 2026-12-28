@@ -9,7 +9,9 @@ import type {
   ResumeInterruptPayload,
   ReviewColumn,
   ReviewDataLinkage,
+  ReviewFilter,
   ReviewGroup,
+  ReviewReduction,
 } from "./types";
 
 type DatasetPlanInterrupt = Extract<
@@ -32,6 +34,51 @@ function columnLabel(column: {
   column: string;
 }): string {
   return `${column.table} · ${column.column}`;
+}
+
+function conditionText(filter: ReviewFilter) {
+  const conditions = filter.value_constraints?.map(({ column, operator, value, values }) => {
+    if (value === null && (operator === "=" || operator === "!=")) {
+      return `${column} IS ${operator === "!=" ? "NOT " : ""}NULL`;
+    }
+    const operand = values ? `(${values.join(", ")})` : value;
+    return [column, operator, operand].filter((part) => part !== undefined).join(" ");
+  });
+  return conditions?.join(" and ") || filter.predicate || filter.description;
+}
+
+function RepeatedRecords({ rules }: { rules: ReviewReduction[] }) {
+  if (!rules.length) return null;
+  return (
+    <section className="db-rag-filter-summary" aria-label="Repeated records">
+      <h3>Repeated records</h3>
+      <ul>
+        {rules.map((rule, index) => {
+          const keys = rule.group_by.map((field) => field.column);
+          const ties = rule.tie_breakers?.map((field) => field.column);
+          const conditions = rule.filters?.map(conditionText).filter(Boolean).join(" and ");
+          return (
+            <li key={index}>
+              <strong>{rule.table}</strong>
+              {keys.length ? <span>Group by {keys.join(", ")}</span> : null}
+              {rule.strategy === "any_match" ? (
+                <span>Flag the group if any record matches {conditions || "the specified conditions"}.</span>
+              ) : null}
+              {rule.strategy === "first" && rule.order_by ? (
+                <span>
+                  Keep the first record ordered by {rule.order_by.column}.
+                  {ties?.length ? ` Break ties using ${ties.join(", ")}.` : ""}
+                </span>
+              ) : null}
+              {rule.aggregates?.map((item) => (
+                <span key={item.field.column}>{item.function.toUpperCase()}({item.field.column})</span>
+              ))}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
 }
 
 export default function DbRagReview(props: Props) {
@@ -181,6 +228,14 @@ function PlanDraft({
           </button>
         </div>
       </header>
+
+      {interrupt.view.row_definition?.trim() ? (
+        <section className="db-rag-filter-summary">
+          <h3>Unit of analysis</h3>
+          <div>{interrupt.view.row_definition}</div>
+        </section>
+      ) : null}
+      <RepeatedRecords rules={interrupt.view.reductions ?? []} />
 
       {technicalDetails ? (
         <details className="db-rag-technical-details" key={interrupt.id}>

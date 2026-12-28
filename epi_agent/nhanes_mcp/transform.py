@@ -54,7 +54,7 @@ def predicate_sql(item, source, books, aliases, only_table):
         refs.add((table, column))
     raw = item["predicate"]
     if not refs or len(raw) > 4000:
-        reject("Supply exact referenced_columns and a bounded canonical predicate")
+        reject("Supply a bounded predicate with exact references in plan.predicates")
     try:
         trees = parse(raw, dialect="duckdb")
     except ParseError:
@@ -119,7 +119,7 @@ def predicate_sql(item, source, books, aliases, only_table):
 
     result = render(trees[0])
     if observed != refs:
-        reject("Canonical filter referenced_columns must exactly match all predicate fields")
+        reject("In plan.predicates, references must list exactly the fields used by the predicate")
     return result, observed
 
 
@@ -137,13 +137,13 @@ def filters_sql(filters, source, books, *, only_table=None, aliases=None):
         constraints = item.get("value_constraints") or []
         if item.get("predicate"):
             if constraints:
-                reject("Use either canonical predicate with exact referenced_columns or structured value_constraints")
+                reject("Use plan.predicates with exact references or structured table filters")
             expression, observed = predicate_sql(item, source, books, aliases, only_table)
             expressions.append("(" + expression + ")")
             fields.update(observed)
             continue
         if not constraints:
-            reject("Give every row filter explicit value_constraints")
+            reject("Specify each condition in table filters with its column, operator and applicable value")
         parts = []
         if refs:
             declared = {(ref.get("source", source), ref.get("table"), ref.get("column")) for ref in refs}

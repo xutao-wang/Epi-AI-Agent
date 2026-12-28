@@ -165,6 +165,11 @@ class EpiAgentRuntimeConfig:
         _no_tool_success_state_patch
     )
     max_iterations: int = DEFAULT_EPI_AGENT_MAX_ITERATIONS
+    request_config: Callable[[dict[str, Any]], EpiAgentRuntimeConfig] | None = None
+
+    def for_state(self, state: dict[str, Any]) -> EpiAgentRuntimeConfig:
+        """Bind generation and execution to the same request-local capabilities."""
+        return self.request_config(state) if self.request_config else self
 
 
 def _terminal_error(code: str, message: str) -> dict[str, Any]:
@@ -878,6 +883,7 @@ def _call_model(
     model: Any,
 ) -> dict[str, Any]:
     cancellation_point()
+    agent_config = agent_config.for_state(state)
     recovery_required = _tool_failure_recovery_required(state.get("failure_signatures") or [])
     prepared = _prepare_model_request(
         state, agent_config=agent_config, tool_failure_recovery=recovery_required,
@@ -928,6 +934,7 @@ async def _acall_model(
     model: Any,
 ) -> dict[str, Any]:
     cancellation_point()
+    agent_config = agent_config.for_state(state)
     recovery_required = _tool_failure_recovery_required(state.get("failure_signatures") or [])
     prepared = _prepare_model_request(
         state, agent_config=agent_config, tool_failure_recovery=recovery_required,
@@ -1566,6 +1573,7 @@ def _execute_tools(
     *,
     agent_config: EpiAgentRuntimeConfig,
 ) -> dict[str, Any]:
+    agent_config = agent_config.for_state(state)
     calls = list(list(state.get("messages") or [])[-1].tool_calls)
     thread_id = _activity_thread_id(config)
     artifact_store = StateArtifactStore.from_state(state)
@@ -1767,6 +1775,7 @@ def _execute_tools(
                         name,
                         arguments,
                         context=context,
+                        from_model=True,
                     )
             finally:
                 cancellation_point()
@@ -1989,15 +1998,13 @@ def _execute_tools(
         )
         for reference in result.artifacts:
             reference_key = (reference.id, reference.kind, reference.version)
-            if reference_key not in known_refs:
-                refs.append(
-                    {
-                        "id": reference.id,
-                        "kind": reference.kind,
-                        "version": reference.version,
-                    }
-                )
-                known_refs.add(reference_key)
+            # Keep references unique and ordered by most recent use. An exact
+            # prior plan can be reopened after returning to study discovery.
+            if reference_key in known_refs:
+                refs = [r for r in refs if not (isinstance(r, dict)
+                        and (r.get("id"), r.get("kind"), r.get("version")) == reference_key)]
+            refs.append(asdict(reference))
+            known_refs.add(reference_key)
             if reference.id not in known_ids:
                 artifact_ids.append(reference.id)
                 known_ids.add(reference.id)

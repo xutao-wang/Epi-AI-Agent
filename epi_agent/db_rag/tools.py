@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,8 +22,14 @@ from db_rag.filter_references import (
     FilterReferenceResolutionError,
     resolve_filter_references,
 )
-from db_rag.catalog import SchemaCatalog, SemanticCatalogUnavailableError
+from db_rag.catalog import (
+    RankedCatalogOutcome,
+    SchemaCatalog,
+    SemanticCatalogUnavailableError,
+    SemanticSchemaCatalog,
+)
 from db_rag.config import EMBEDDING_MODEL
+from db_rag.structural_fields import CatalogSupport, catalog_design_for
 from db_rag.retrieval_status import RetrievalOutcome, hybrid_status
 from db_rag.service.dataset_naming import deterministic_dataset_name
 from db_rag.service.models import (
@@ -45,12 +51,13 @@ from epi_agent.artifacts import (
     StoredArtifact,
     dataset_plan_from_artifact,
     matches_artifact_identity,
+    plan_package_matches,
     python_review_evidence_matches,
 )
 from epi_agent.db_rag import persistence as db_rag_persistence
 from epi_agent.db_rag.metadata import metadata_tool_result
 from epi_agent.dataset_requirements import AssessRequirementsArguments, assess_requirements
-from epi_agent.metadata_evidence import METADATA_KINDS, record_local_page
+from epi_agent.metadata_evidence import METADATA_KINDS, record_local_page, source_binding_is_current
 from epi_agent.dataset_reuse import dataset_storage_content
 from epi_agent.db_rag.references import FieldRef, TableRef
 from epi_agent.db_rag.quality import inspect_dataset as inspect_dataset_artifact
@@ -71,7 +78,7 @@ from epi_agent.protocol import (
     require_context_study,
 )
 from epi_agent.registry import ToolRegistry
-from epi_agent.nhanes_mcp.provider import BlackSwanSource, source_for as nhanes_source_for, source_for_plan
+from epi_agent.optional_provider import is_nhanes_source, planning_provider, source_for as nhanes_source_for, source_for_plan
 from epi_agent.studies import StudySourceUnavailableError
 from utils.dataset_artifacts import (
     cleanup_dataset_staging,
@@ -128,7 +135,7 @@ class OpenArtifactArguments(BaseModel):
     )
 
 
-class CatalogSearchArguments(BaseModel):
+class SearchArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     study_id: str = Field(min_length=1, max_length=512)
@@ -144,7 +151,7 @@ class CatalogSearchArguments(BaseModel):
         default=5,
         ge=1,
         le=_MAX_SEARCH_HITS,
-        description="Maximum catalog hits returned for each semantic probe.",
+        description="Maximum depth per search probe.",
     )
 
     @field_validator("queries")
@@ -154,6 +161,17 @@ class CatalogSearchArguments(BaseModel):
         if any(not query for query in normalized):
             raise ValueError("Catalog semantic probes cannot be empty.")
         return normalized
+
+
+class CatalogSearchArguments(SearchArguments):
+    support: CatalogSupport | None = Field(
+        default=None,
+        description=(
+            "For SQL studies with catalog_support, select needed supporting roles and "
+            "dimension/value IDs from that study when decomposing the request. "
+            "Set linkage only for a requested relationship. Omit when unnecessary."
+        ),
+    )
 
 
 class InspectTableArguments(BaseModel):
@@ -189,6 +207,18 @@ class SaveDatasetPlanArguments(BaseModel):
     plan: DatasetPlan
     prior_id: str | None = None
     prior_version: int | None = Field(default=None, ge=1)
+
+
+class _PlanSpec(ToolSpec):
+    def input_model(self, arguments):
+        # Previously recorded full calls still validate against the original model.
+        plan = arguments.get("plan") if isinstance(arguments, dict) else None
+        if isinstance(plan, DatasetPlan) or (
+            isinstance(plan, dict) and not {"tables", "tables:"}.intersection(plan)
+            and {"concepts", "concepts:"}.intersection(plan)
+        ):
+            return SaveDatasetPlanArguments
+        return self.args_model
 
 
 class ValidateDatasetPlanArguments(BaseModel):
@@ -285,7 +315,8 @@ def _save_observation(
             **({"source_id": source_id} if source_id else {}),
             **({"owner_key": owner_storage_key(context.thread_storage.owner_user_id)}
                if kind.startswith("nhanes_") and context.thread_storage else {}),
-            **({"package_version": context.studies.require(study_id).package_version} if kind in METADATA_KINDS else {}),
+            **({"package_version": context.studies.require(study_id).package_version}
+               if kind in METADATA_KINDS or kind == "relationship_profile" else {}),
         },
         summary=summary,
     )
@@ -684,14 +715,18 @@ def _compact_catalog_hit(value: Any) -> dict[str, Any]:
 
 def _render_catalog_search(content: dict[str, Any]) -> dict[str, Any]:
     probes: list[dict[str, Any]] = []
-    for value in _collection(content, "probes")[:_MAX_CATALOG_QUERIES]:
+    pooled = content.get("ranking") == "question"
+    for index, value in enumerate(_collection(content, "probes")[:_MAX_CATALOG_QUERIES]):
+        if pooled and index >= len(RankedCatalogOutcome.groups):
+            break
+        cap = RankedCatalogOutcome.groups[index][1] if pooled else _MAX_SEARCH_HITS
         if not isinstance(value, dict):
             continue
         hits = [
             hit
             for hit in (
                 _compact_catalog_hit(item)
-                for item in _collection(value, "hits")[:_MAX_SEARCH_HITS]
+                for item in _collection(value, "hits")[:cap]
             )
             if hit
         ]
@@ -752,6 +787,7 @@ def _render_catalog_search(content: dict[str, Any]) -> dict[str, Any]:
             _collection(content, "source_ids"),
             limit=50,
         ),
+        **({"ranking": "question"} if pooled else {}),
         "retrieval_summary": safe_summary,
         "probes": probes,
     }
@@ -1105,9 +1141,12 @@ def _resolve_table_ref(
 
 def _catalog_field_exists_for_study(
     study: Any,
+    source: str,
     table: str,
     column: str,
 ) -> bool:
+    if isinstance(study.catalog, SchemaCatalog):
+        return study.catalog.field_metadata(source, table, column) is not None
     field_exists = getattr(study.catalog, "field_exists", None)
     if not callable(field_exists):
         raise ToolExecutionError(
@@ -1153,6 +1192,19 @@ def _open_artifact(arguments: dict[str, Any], context: ToolContext) -> ToolResul
         artifact_id=artifact_id,
         version=arguments["version"],
     )
+    # Opening a saved record must never silently switch the planning scope.
+    if context.revision_studies is not None and artifact.provenance.get("study_id"):
+        selected = require_context_study(context, artifact.provenance["study_id"])
+        if artifact.kind == "dataset_plan":
+            try:
+                plan = dataset_plan_from_artifact(artifact)
+            except ValueError as error:
+                raise ToolExecutionError("PLAN_STUDY_LINEAGE_INVALID", str(error), recoverable=True) from error
+            _require_plan_study(context, plan, stored=artifact)
+        elif artifact.kind in METADATA_KINDS and not source_binding_is_current(artifact, selected):
+            raise ToolExecutionError(
+                "METADATA_STALE", "Inspect metadata for the selected study source.", recoverable=True,
+            )
     if artifact.kind in _DATASET_KINDS:
         renderer = _render_dataset
     else:
@@ -1172,6 +1224,10 @@ def _open_artifact(arguments: dict[str, Any], context: ToolContext) -> ToolResul
             recoverable=True,
         ) from error
     reference = ArtifactRef(id=artifact.id, kind=artifact.kind, version=artifact.version)
+    if artifact.kind == "relationship_profile" and "package_version" in artifact.provenance:
+        study = require_context_study(context, artifact.provenance.get("study_id"))
+        if not _relationship_is_current(artifact, study, artifact.content.get("source")):
+            raise ToolExecutionError("METADATA_STALE", "Profile the current study relationship.", recoverable=True)
     if artifact.kind in {"catalog_search", "table_profile"}:
         result = metadata_tool_result(
             safe_content,
@@ -1213,6 +1269,16 @@ def _search_catalog(arguments: dict[str, Any], context: ToolContext) -> ToolResu
     limit = min(int(arguments["limit"]), _MAX_SEARCH_HITS)
     queries = list(arguments["queries"])
     study = require_context_study(context, arguments["study_id"])
+    support = None
+    if arguments.get("support") is not None:
+        support = CatalogSupport.model_validate(arguments["support"])
+        design = catalog_design_for(study)
+        if not design or not design.accepts(support):
+            raise ToolExecutionError(
+                "CATALOG_SUPPORT_INVALID",
+                "Use only the selected study's catalog_support IDs or omit support.",
+                recoverable=True,
+            )
     if nhanes_source_for(study):
         from epi_agent.nhanes_mcp.workflow import search
         return search(arguments, context)
@@ -1234,7 +1300,11 @@ def _search_catalog(arguments: dict[str, Any], context: ToolContext) -> ToolResu
     all_columns: set[tuple[str, str, str]] = set()
     probe_results: list[dict[str, Any]] = []
     try:
-        if callable(search_many_with_status):
+        if isinstance(study.catalog, SemanticSchemaCatalog) and context.catalog_question:
+            outcome = study.catalog.search_many_with_status(
+                queries, limit=limit, question=context.catalog_question, support=support,
+            )
+        elif callable(search_many_with_status):
             outcome = search_many_with_status(queries, limit=limit)
         else:
             outcome = RetrievalOutcome(
@@ -1250,15 +1320,17 @@ def _search_catalog(arguments: dict[str, Any], context: ToolContext) -> ToolResu
             recoverable=True,
         ) from error
     provider_batches = outcome.value
-    if len(provider_batches) != len(queries):
+    pooled = isinstance(outcome, RankedCatalogOutcome)
+    groups = RankedCatalogOutcome.groups if pooled else [(q, limit) for q in queries]
+    if len(provider_batches) != len(groups):
         raise ToolExecutionError(
             "CATALOG_RESPONSE_INVALID",
             "Catalog search did not return one result batch per semantic probe.",
             recoverable=True,
         )
-    for query, provider_hits in zip(queries, provider_batches):
+    for (query, group_limit), provider_hits in zip(groups, provider_batches):
         normalized_hits: list[dict[str, Any]] = []
-        for provider_hit in provider_hits[:limit]:
+        for provider_hit in provider_hits[:group_limit]:
             hit = _schema_evidence_hit(provider_hit)
             source = str(hit.get("source") or "").strip()
             if not source and len(source_ids) == 1:
@@ -1325,6 +1397,8 @@ def _search_catalog(arguments: dict[str, Any], context: ToolContext) -> ToolResu
     content = {
         "study_id": study.study_id,
         "queries": queries,
+        **({"support": support.model_dump()} if pooled and support else {}),
+        **({"ranking": "question"} if pooled else {}),
         "source_ids": source_ids,
         "retrieval_mode": outcome.status.mode,
         "embedding": outcome.status.as_dict(),
@@ -1361,7 +1435,7 @@ def _inspect_table(arguments: dict[str, Any], context: ToolContext) -> ToolResul
         context,
         arguments["table_ref"],
     )
-    if isinstance(_source, BlackSwanSource):
+    if is_nhanes_source(_source):
         from epi_agent.nhanes_mcp.workflow import codebooks
         return codebooks({"study_id": study.study_id, "tables": [table_ref.table], "offset": arguments["offset"]}, context)
     inspect_table = getattr(study.catalog, "inspect_table", None)
@@ -1452,6 +1526,7 @@ def _find_join_paths(arguments: dict[str, Any], context: ToolContext) -> ToolRes
     for field in required_fields:
         if not _catalog_field_exists_for_study(
             study,
+            field.source_id,
             field.table,
             field.column,
         ):
@@ -1587,9 +1662,11 @@ def _profile_relationship(
     )
 
 
-def _require_plan_study(context: ToolContext, plan: DatasetPlan) -> Any:
+def _require_plan_study(
+    context: ToolContext, plan: DatasetPlan, *, stored: StoredArtifact | None = None,
+) -> Any:
     try:
-        return require_context_study(context, plan.study_id)
+        study = require_context_study(context, plan.study_id)
     except ToolExecutionError as error:
         if error.code not in {
             "STUDY_NOT_AVAILABLE",
@@ -1602,6 +1679,31 @@ def _require_plan_study(context: ToolContext, plan: DatasetPlan) -> Any:
             recoverable=True,
             details={"study_id": plan.study_id},
         ) from error
+    if (plan.source_codebooks or plan.cycle_mappings or plan.pool_derivations) and not source_for_plan(study, plan):
+        raise ToolExecutionError(
+            "PLAN_PROVIDER_UNAVAILABLE",
+            "The selected study has no matching provider for this plan's codebooks or release mappings.",
+            recoverable=True,
+        )
+    if stored is not None:
+        version = stored.provenance.get("package_version")
+        if not plan_package_matches(stored, study.package_version):
+            raise ToolExecutionError(
+                "PLAN_PACKAGE_CHANGED",
+                "The saved plan does not match the installed study version. "
+                "Check the current study design and metadata and submit a fresh draft for review.",
+                recoverable=True,
+                details={"study_id": study.study_id, "plan_package_version": version,
+                         "installed_package_version": study.package_version},
+            )
+        if context.revision_studies is not None and any(
+            key[0] not in study.data_sources for key in _plan_reference_keys(plan)
+        ):
+            raise ToolExecutionError(
+                "PLAN_SOURCE_UNAVAILABLE", "The plan uses a different source from the current selection.",
+                recoverable=True,
+            )
+    return study
 
 
 def _current_nhanes_plan_feedback(context: ToolContext, study: Any, prior_id: str | None) -> StoredArtifact | None:
@@ -1679,9 +1781,57 @@ def _pending_revision_input(store: ArtifactStore, prior: StoredArtifact) -> dict
     return {"id": pending[0].id, "version": pending[0].version}
 
 
+def _alias_sql_join_keys(plan: DatasetPlan, study: Any) -> None:
+    """Name both requested endpoints of one verified join before draft review."""
+    if len(plan.operations) != 1:
+        return
+    op = plan.operations[0]
+    if (
+        op.name != "join" or op.join_type not in {"inner", "left"}
+        or not op.source or not op.left_table or not op.right_table
+        or op.left_table == op.right_table or len(op.key_pairs) != 1
+    ):
+        return
+    pair = op.key_pairs[0]
+    key = pair.left_column
+    if key != pair.right_column:
+        return
+    aliases = {op.left_table: f"left_{key}", op.right_table: f"right_{key}"}
+    fields = [*plan.required_fields, *(f for c in plan.concepts for f in c.fields)]
+    endpoints = [
+        f for f in fields if f.source == op.source and f.column == key and f.table in aliases
+    ]
+    if {f.table for f in endpoints} != aliases.keys() or any(f.output_column for f in endpoints):
+        return
+    names = {(f.output_column or f.column).casefold() for f in fields}
+    if any(alias.casefold() in names for alias in aliases.values()):
+        return
+    # A matching spelling alone is insufficient. Use the catalog-authorized
+    # relationship, and never change the join or discard the nullable right key.
+    try:
+        inventory = _relationship_inventory_for_study(study, op.source)
+        pairs = [(key, key)]
+        profile = _bounded_model_dump(
+            inventory.profile_relationship(op.left_table, op.right_table, pairs)
+        )
+    except (ToolExecutionError, KeyError, ValueError, duckdb.Error):
+        return
+    if (
+        profile.get("matched_keys", 0) > 0
+        and profile.get("left_cardinality") == profile.get("right_cardinality") == "one"
+        and _profile_matches_operation(
+            profile, left_table=op.left_table, right_table=op.right_table, key_pairs=pairs
+        )
+    ):
+        for field in endpoints:
+            field.output_column = aliases[field.table]
+
+
 def _save_dataset_plan(
     arguments: dict[str, Any],
     context: ToolContext,
+    *,
+    reject_unchanged_draft: bool = False,
 ) -> ToolResult:
     plan = DatasetPlan.model_validate(arguments["plan"])
     study = _require_plan_study(context, plan)
@@ -1694,8 +1844,6 @@ def _save_dataset_plan(
             "A revision of this reviewed Python dataset requires fields from its NHANES source.",
             recoverable=True,
         )
-    if (plan.cycle_mappings or plan.pool_derivations) and not nhanes_source:
-        raise ToolExecutionError("NHANES_PLAN_UNSUPPORTED", "Cycle mappings require a Black Swan multi-cycle study.", recoverable=True)
     if nhanes_source:
         from epi_agent.nhanes_mcp.workflow import validate_plan
         plan = validate_plan(plan, context, nhanes_source)
@@ -1715,7 +1863,7 @@ def _save_dataset_plan(
                     "column": column,
                 },
             )
-        if not nhanes_source and not _catalog_field_exists_for_study(study, table, column):
+        if not nhanes_source and not _catalog_field_exists_for_study(study, source, table, column):
             raise ToolExecutionError(
                 "PLAN_FIELD_UNAVAILABLE",
                 f"Plan field is unavailable: {source}.{table}.{column}",
@@ -1727,6 +1875,8 @@ def _save_dataset_plan(
                     "column": column,
                 },
             )
+    if not nhanes_source:
+        _alias_sql_join_keys(plan, study)
     prior_id = arguments.get("prior_id")
     prior_version = arguments.get("prior_version")
     if (prior_id is None) != (prior_version is None):
@@ -1738,6 +1888,7 @@ def _save_dataset_plan(
     store = _store(context)
     provenance = {
         "study_id": study.study_id,
+        "package_version": study.package_version,
         "thread_id": context.thread_id,
         "producer": "dbrag-save_dataset_plan",
     }
@@ -1750,6 +1901,8 @@ def _save_dataset_plan(
             version=prior_version,
             kind="dataset_plan",
         )
+        if prior.provenance.get("study_id") == study.study_id:
+            _require_plan_study(context, plan, stored=prior)
     if current := displaced_plan(context, plan, prior_id):
         raise ToolExecutionError(
             "PLAN_REVISION_OUTDATED",
@@ -1832,7 +1985,12 @@ def _save_dataset_plan(
                 raise ToolExecutionError(
                     "PLAN_STUDY_LINEAGE_INVALID", str(error), recoverable=True,
                 ) from error
-            prior_source = source_for_plan(_require_plan_study(context, prior_plan), prior_plan)
+            prior_context = context
+            if (request and nhanes_source and nhanes_source.cycles and context.revision_studies
+                    and prior_plan.study_id != plan.study_id):
+                prior_context = replace(context, studies=context.revision_studies)
+            prior_study = _require_plan_study(prior_context, prior_plan, stored=prior)
+            prior_source = source_for_plan(prior_study, prior_plan)
             expanded_cycles = (request and nhanes_source and nhanes_source.cycles and prior_source
                                and prior_source.cycle in {m.cycle for m in plan.cycle_mappings})
             if prior_plan.study_id != plan.study_id and not expanded_cycles:
@@ -1863,6 +2021,21 @@ def _save_dataset_plan(
                 summary=f"Dataset plan version {version}",
             )
     if reference is None:
+        # Compare the expanded plan so equivalent compact inputs keep the same review target.
+        if (
+            reject_unchanged_draft and prior is not None and prior.status == "draft"
+            and prior.provenance.get("thread_id") == context.thread_id
+            and prior.provenance.get("study_id") == study.study_id
+            and _canonical_content_sha256(prior.content) == _canonical_content_sha256(plan.model_dump(mode="json"))
+        ):
+            raise ToolExecutionError(
+                "PLAN_DRAFT_UNCHANGED",
+                f"Draft plan_id={prior.id} version={prior.version} is unchanged. "
+                "If ready, call dbrag-request_dataset_plan_review with this plan_id and version. "
+                "Otherwise correct the draft before saving again.",
+                recoverable=True,
+                details={"plan_id": prior.id, "version": prior.version},
+            )
         try:
             reference = store.save_dataset_plan(
                 plan,
@@ -2080,9 +2253,21 @@ def _profile_matches_operation(
     return False
 
 
+def _relationship_is_current(artifact: StoredArtifact, study: Any, source_id: str | None) -> bool:
+    """Table names and key pairs alone cannot identify an installation."""
+    source = source_id or study.source_id
+    return (
+        artifact.provenance.get("study_id") == artifact.content.get("study_id") == study.study_id
+        and artifact.provenance.get("package_version", "") == study.package_version
+        and artifact.content.get("source") == source
+        and source in study.data_sources
+    )
+
+
 def _relationship_metric_for_operation(
     context: ToolContext,
     operation: dict[str, Any],
+    study_id: str,
 ) -> dict[str, Any]:
     artifact_id = str(
         operation.get("relationship_artifact_id") or ""
@@ -2094,6 +2279,13 @@ def _relationship_metric_for_operation(
         version=artifact_version,
         kind="relationship_profile",
     )
+    study = require_context_study(context, study_id)
+    if not _relationship_is_current(relationship, study, operation.get("source")):
+        raise ToolExecutionError(
+            "PLAN_RELATIONSHIP_UNPROVEN",
+            "Relationship evidence belongs to a different study, version or source.",
+            recoverable=True,
+        )
     key_pairs = _operation_key_pairs(operation)
     left_table = str(operation.get("left_table") or "")
     right_table = str(operation.get("right_table") or "")
@@ -2135,7 +2327,7 @@ def _plan_relationship_metrics(
         if str(operation.get("name") or "").strip().casefold() != "join":
             continue
         try:
-            metrics.append(_relationship_metric_for_operation(context, operation))
+            metrics.append(_relationship_metric_for_operation(context, operation, plan.study_id))
         except (
             ToolExecutionError,
             AttributeError,
@@ -2546,7 +2738,7 @@ def _validate_dataset_plan(
             str(error),
             recoverable=True,
         ) from error
-    study = _require_plan_study(context, plan)
+    study = _require_plan_study(context, plan, stored=stored)
     if source := source_for_plan(study, plan):
         from epi_agent.nhanes_mcp.workflow import validate_plan
         validate_plan(plan, context, source)
@@ -2579,6 +2771,7 @@ def _validate_dataset_plan(
             continue
         if not table or not column or not _catalog_field_exists_for_study(
             study,
+            source,
             table,
             column,
         ):
@@ -2705,7 +2898,7 @@ def _approved_plan(
             str(error),
             recoverable=True,
         ) from error
-    _require_plan_study(context, plan)
+    _require_plan_study(context, plan, stored=stored)
     return stored, plan
 
 
@@ -4708,7 +4901,17 @@ def _inspect_dataset(
     )
 
 
-def build_db_rag_tool_registry(*, studies=None) -> ToolRegistry:
+def build_db_rag_tool_registry(*, studies=None, planning_mode=None) -> ToolRegistry:
+    from .simple_plan import ScopedSqlSaveArguments, SimpleSaveArguments, SqlSaveArguments, save_simple
+
+    provider = planning_provider(studies) if planning_mode != "sql" else None
+    plan_arguments = SimpleSaveArguments if provider else SqlSaveArguments
+    if planning_mode == "sql":
+        plan_arguments = ScopedSqlSaveArguments
+    elif planning_mode == "provider":
+        if provider is None:
+            raise ValueError("A provider-specific plan requires an installed source.")
+        plan_arguments = provider.plan_arguments()
     definitions: list[
         tuple[str, str, type[BaseModel], bool, bool, Callable[..., ToolResult]]
     ] = [
@@ -4729,6 +4932,7 @@ def build_db_rag_tool_registry(*, studies=None) -> ToolRegistry:
             (
                 "Batch all currently needed semantic schema probes, search the "
                 "runtime catalog once, and return complete stored definitions and coding metadata. "
+                "Question-ranked results pool probes into up to 12 fields and 4 table summaries. "
                 "Follow next_page tool arguments until all retrieved evidence is read."
             ),
             CatalogSearchArguments,
@@ -4776,14 +4980,12 @@ def build_db_rag_tool_registry(*, studies=None) -> ToolRegistry:
         ),
         (
             "save_dataset_plan",
-            (
-                "Save a complete structured dataset plan or exact revision; "
-                "every join must declare inner or left join_type."
-            ),
-            SaveDatasetPlanArguments,
+            ("Save a draft or revision. Give tables in join order, first anchor then left or inner. "
+             "For revisions include the exact prior_id and prior_version."),
+            plan_arguments,
             False,
             False,
-            _save_dataset_plan,
+            save_simple,
         ),
         (
             "validate_dataset_plan",
@@ -4823,10 +5025,17 @@ def build_db_rag_tool_registry(*, studies=None) -> ToolRegistry:
             _inspect_dataset,
         ),
     ]
+    # Keep only shared preparation and review operations for a provider
+    # which supplies its own discovery and extraction tools.
+    if planning_mode == "provider":
+        sql_operations = {"search_catalog", "inspect_table", "find_join_paths",
+                          "profile_relationship", "validate_and_extract"}
+        definitions = [entry for entry in definitions if entry[0] not in sql_operations]
     tools: list[AgentTool] = [
         _FunctionTool(
-            spec=ToolSpec(
+            spec=(_PlanSpec if operation == "save_dataset_plan" else ToolSpec)(
                 name=_dbrag_tool_name(operation),
+                aliases=("dbrag-save_simple_dataset_plan",) if operation == "save_dataset_plan" else (),
                 description=description,
                 args_model=args_model,
                 read_only=read_only,
@@ -4847,9 +5056,12 @@ def build_db_rag_tool_registry(*, studies=None) -> ToolRegistry:
         )
         for operation, description, args_model, read_only, interrupting, handler in definitions
     ]
-    if studies and any(nhanes_source_for(study) for study in studies.values):
-        from epi_agent.nhanes_mcp.workflow import tools as nhanes_tools
-        tools.extend(nhanes_tools())
+    if provider:
+        tools.extend(provider.tools())
+    if planning_mode == "discovery":
+        # A new mixed-provider request has no evidence for choosing a plan
+        # contract. Reading an existing plan also establishes its source.
+        return ToolRegistry(t for t in tools if t.spec.read_only)
     tools.append(RequestDatasetPlanReviewTool())
     tools.append(RequestDatasetReviewTool())
     return ToolRegistry(tools)

@@ -17,6 +17,7 @@ from study_package.manifest import (
 from utils.env_loader import load_app_environment
 
 from .config import PROJECT_ROOT
+from .structural_fields import RetrievalDesign, load_retrieval_design
 from .embedding_routes import EmbeddingRoute, resolve_embedding_route
 from .retrieval_status import (
     EmbeddingReasonCode,
@@ -77,6 +78,7 @@ class MarkdownStudyDesign:
     chroma_path: Path
     embedding_model: str
     embedding_route: EmbeddingRoute | None = None
+    retrieval_design: RetrievalDesign | None = None
 
     @classmethod
     def from_package(
@@ -98,6 +100,9 @@ class MarkdownStudyDesign:
             package_version=manifest.package_version,
             overview_path=design_root / declaration.overview,
             design_root=design_root,
+            retrieval_design=load_retrieval_design(
+                design_root, manifest.study_id, manifest.database.source_id, None,
+            ),
             chroma_path=resolve_package_path(
                 package_root,
                 manifest.database.index,

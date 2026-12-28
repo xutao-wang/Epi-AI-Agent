@@ -5,8 +5,9 @@ import pytest
 from api.schemas import DatasetPlanReviewView
 from db_rag.catalog import SchemaCatalog
 from epi_agent.artifacts import DatasetPlan, StateArtifactStore
-from epi_agent.db_rag.reviews import _nhanes_review_details, _plan_review_view
+from epi_agent.db_rag.reviews import _plan_review_view
 from epi_agent.nhanes_mcp import provider
+from epi_agent.nhanes_mcp.review import review_details
 from epi_agent.protocol import ToolContext, ToolExecutionError
 from epi_agent.studies import StudyBundle, StudyRegistry
 
@@ -142,7 +143,7 @@ def test_short_goal_preserves_complete_technical_details_and_plan(pooled_plan):
     assert "Keep all rows from demographics when linking diabetes by SEQN." in details
     assert "Retain stratum and form pooled_stratum from CYCLE and the original stratum." in details
     assert "2021-2023 demographics uses DEMO_L (SEQN = SEQN, stratum = STR_L" in details
-    assert details == _nhanes_review_details(plan, context)
+    assert details == review_details(plan, context)
     assert view["filters"] == plan.filters
     assert view["joins"][0]["join_type"] == "left"
     assert view["joins"][0]["key_pairs"] == [{"left_column": "SEQN", "right_column": "SEQN"}]
@@ -177,13 +178,18 @@ def test_pooled_field_descriptions_use_exact_pinned_codebooks(pooled_plan):
     assert set(view["selected_fields"]) == {column["key"] for column in columns.values()}
 
 
-def test_missing_nhanes_pin_keeps_the_existing_recoverable_error(pooled_plan):
+def test_stale_nhanes_pin_does_not_rebind_or_request_another_lookup(pooled_plan):
     plan, context = pooled_plan
     plan.source_codebooks["2021-2023/DEMO_L"] = "unavailable"
 
-    with pytest.raises(ToolExecutionError, match="Inspect exact CDC codebooks") as rejected:
+    before = context.artifact_store.snapshot()
+    with pytest.raises(ToolExecutionError, match="source_codebooks") as rejected:
         review(plan, context)
     assert rejected.value.recoverable
+    assert "2021-2023/DEMO_L" in str(rejected.value)
+    assert "Inspect exact CDC codebooks" not in str(rejected.value)
+    assert context.artifact_store.snapshot() == before
+    assert plan.source_codebooks["2021-2023/DEMO_L"] == "unavailable"
 
 
 def test_sql_descriptions_come_from_the_selected_study_and_exact_source():
@@ -215,6 +221,41 @@ def test_sql_descriptions_come_from_the_selected_study_and_exact_source():
     assert view["goal"] == plan.goal
 
 
+def test_review_keeps_row_unit_and_exact_visit_rules_separate_from_population_filters():
+    study = StudyBundle("trial", "Trial", None, SchemaCatalog({"columns": []}), {"db": object()})
+    context = ToolContext(studies=StudyRegistry((study,)), artifact_store=StateArtifactStore(),
+                          thread_id="trial", policy=None)
+    def ref(column):
+        return dict(source="db", table="visits", column=column)
+
+    group = dict(source="db", table="visits", group_by=[ref("person")])
+    condition = dict(description="A missed visit", value_constraints=[
+        dict(**ref("missed"), operator="=", value="Yes", path="/private"),
+    ], secret="omitted")
+    plan = DatasetPlan(
+        study_id="trial", goal="Review visits.", row_definition="One row per household contact.",
+        concepts=[dict(concept_id="status", label="Status", fields=[ref("missed")])],
+        reductions=[
+            dict(**group, strategy="any_match", filters=[condition]),
+            dict(**group, strategy="aggregate", aggregates=[dict(field=ref("day"), function="count")]),
+            dict(**group, strategy="first", order_by=ref("day"), tie_breakers=[ref("time")]),
+        ],
+    )
+    before = plan.model_dump(mode="json")
+    data = review(plan, context)
+    view = DatasetPlanReviewView.model_validate(data)
+    assert view.row_definition == plan.row_definition
+    assert view.filters == []
+    match, aggregate, first = view.reductions
+    assert match["group_by"] == [ref("person")] and match["strategy"] == "any_match"
+    assert match["filters"] == [dict(description="A missed visit", value_constraints=[
+        dict(**ref("missed"), operator="=", value="Yes"),
+    ])]
+    assert aggregate["aggregates"] == [dict(field=ref("day"), function="count")]
+    assert first["order_by"] == ref("day") and first["tie_breakers"] == [ref("time")]
+    assert plan.model_dump(mode="json") == before
+
+
 def test_historical_review_view_preserves_its_text_and_defaults_display_fields():
     legacy = {
         "dataset_title": "Historical plan",
@@ -227,6 +268,7 @@ def test_historical_review_view_preserves_its_text_and_defaults_display_fields()
     }
 
     view = DatasetPlanReviewView.model_validate(legacy)
+    assert view.row_definition == "" and view.reductions == []
     assert view.goal == legacy["goal"]
     assert view.cycles == view.warnings == []
     assert view.technical_details == ""

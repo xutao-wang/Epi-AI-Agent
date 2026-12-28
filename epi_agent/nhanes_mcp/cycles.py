@@ -59,12 +59,11 @@ def _reject_generated_cycle(reason):
         f"CYCLE is generated automatically from each approved release and always returned in pooled output. {reason}",
         recoverable=True,
         details={"instruction": (
-            "In dbrag-save_dataset_plan, omit the generated CYCLE from concepts, required_fields, and both sides "
-            "of cycle_mappings columns. Keep the requested CYCLE output in the goal or row_definition. "
-            "Give independently documented scientific fields valid codebook mappings and distinct output names. "
-            "Preserve the requested cohort, joins, and other scientific choices. Express release selection through "
-            "cycle_mappings. If a condition on CYCLE cannot be represented with the supported inputs and release "
-            "selection, clarify the request or explain the limitation."
+            "In dbrag-save_dataset_plan, select releases with plan.cycles. Omit the generated CYCLE "
+            "from table columns and column_map. Do not name an output CYCLE in aliases or pool_derivations. "
+            "Describe the requested CYCLE output in goal or row_definition. Give independently documented "
+            "scientific fields distinct output names. Preserve the requested cohort, joins and other scientific "
+            "choices. If release selection cannot represent a condition on CYCLE, clarify or explain the limitation."
         )},
     )
 
@@ -78,13 +77,11 @@ def _reject_single_release_pooling(cycle):
         details={
             "study_id": study_id, "source_id": source_id,
             "instruction": (
-                f"For one requested release, use study_id {study_id} and source {source_id}. "
-                "Translate logical table/column aliases to the inspected physical CDC table/column names "
-                "in concepts, required_fields, filters, reductions and both join endpoints/keys. "
-                "Omit cycle_mappings and pool_derivations from an ordinary single-release plan. "
-                "Preserve the requested cohort, variables and scientific choices; clarify a derivation "
-                "that cannot be represented rather than silently discarding it. Multiple tables within "
-                "the release can still be joined. Use nhanes-multi-cycle only if the user actually requests "
+                f'Use study_id {study_id} and set plan.cycles to ["{cycle}"]. '
+                "For each entry in plan.tables put one physical CDC table in names and use its inspected "
+                "column names in columns and filters. Omit column_map and pool_derivations. "
+                "Preserve the requested cohort, joins and scientific choices. Clarify any derivation that "
+                "cannot be represented. Use nhanes-multi-cycle only if the user actually requests "
                 "two or more complete enabled releases. Do not add releases to satisfy validation, "
                 "and do not report this plan-format error as unavailable single-release data."
             ),
@@ -181,7 +178,14 @@ def bind(plan, context, source):
                        and r.provenance.get("thread_id", context.thread_id) == context.thread_id
                        and (not pinned or pinned.get(key) == r.id)]
             if not matches:
-                if source.cycles and not pinned:
+                if pinned:
+                    reject(
+                        f"The source_codebooks reference for {cycle}/{physical} is missing or does not "
+                        "match an active codebook for this study and thread. "
+                        "Omit source_codebooks when proposing a new plan so the server can bind inspected "
+                        "codebooks. Never edit approved references. A replacement plan requires review."
+                    )
+                if source.cycles:
                     reject(
                         f"Missing {physical} for {cycle}. Single-cycle codebooks cannot satisfy a multi-cycle plan. "
                         f"Call nhanes-codebooks with study_id={plan.study_id} and cycle={cycle}. "

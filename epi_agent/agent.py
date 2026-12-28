@@ -1,6 +1,8 @@
 """General single-loop EpiAgent configuration."""
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import lru_cache
 import json
 from pathlib import Path
 from typing import Any
@@ -12,8 +14,8 @@ from langchain_core.messages import HumanMessage
 from epi_agent.activity import ActivitySink, NULL_ACTIVITY_SINK
 from epi_agent.artifacts import StateArtifactStore
 from epi_agent.attachments.tools import build_attachment_tool_registry
-from epi_agent.nhanes_mcp.provider import source_for as nhanes_source_for
-from epi_agent.db_rag.prompt import DB_RAG_SYSTEM_PROMPT
+from epi_agent.optional_provider import planning_provider
+from epi_agent.db_rag.prompt import DB_RAG_SYSTEM_PROMPT, DISCOVERY_PROMPT, SHARED_PLANNING_PROMPT
 from epi_agent.db_rag.tools import build_db_rag_tool_registry
 from epi_agent.protocol import ToolContext
 from epi_agent.registry import ToolRegistry
@@ -45,6 +47,8 @@ from epi_agent.tool_packs.studies import (
     STUDY_ROUTING_SYSTEM_PROMPT,
     render_installed_study_context,
 )
+from epi_agent.tool_packs.studies.planning import PlanningScope, ReconsiderStudies, initial_scope, planning_scope
+from epi_agent.tool_packs.studies.prompt import RECONSIDER_PROMPT, SELECTED_STUDY_PROMPT
 from utils.attachment_readers import AttachmentReaderService
 from utils.dataset_artifacts import is_selectable_dataset_artifact
 from utils.model_runtime_profiles import ModelRuntimeProfile
@@ -175,18 +179,32 @@ def build_general_system_prompt(
     include_db_rag: bool,
     include_study_design: bool = False,
     include_nhanes: bool = False,
+    scope: PlanningScope | None = None,
+    can_reconsider: bool = False,
+    provider_guidance: str = "",
 ) -> str:
     sections = [
         GENERAL_CORE_INSTRUCTIONS,
         PYTHON_EXECUTION_POLICY_GUIDANCE,
-        STUDY_ROUTING_SYSTEM_PROMPT,
+        SELECTED_STUDY_PROMPT if scope and scope.study_id else STUDY_ROUTING_SYSTEM_PROMPT,
         build_publication_system_prompt(
             include_pubmed=is_pubmed_configured(),
         ),
     ]
+    if can_reconsider:
+        sections.append(RECONSIDER_PROMPT)
     if include_db_rag:
-        sections.append(DB_RAG_SYSTEM_PROMPT)
-        if include_nhanes:
+        mode = scope.mode if scope else None
+        if mode == "discovery":
+            sections.append(DISCOVERY_PROMPT)
+        elif mode == "provider":
+            sections.append(SHARED_PLANNING_PROMPT)
+        else:
+            sections.append(DB_RAG_SYSTEM_PROMPT)
+        if provider_guidance:
+            sections.append(provider_guidance)
+        elif include_nhanes and scope is None:
+            # Backwards-compatible full prompt for offline callers only.
             from epi_agent.nhanes_mcp.guidance import NHANES_GUIDANCE
             sections.append(NHANES_GUIDANCE)
     if include_study_design:
@@ -429,6 +447,13 @@ def _positive_int(value: object) -> int | None:
     return value
 
 
+def _catalog_question(state: dict[str, Any]) -> str:
+    for message in reversed(state.get("messages") or []):
+        if isinstance(message, HumanMessage):
+            return str(message.text).strip()
+    return ""
+
+
 def _latest_human_attachment_ids(state: dict[str, Any]) -> set[str]:
     for message in reversed(list(state.get("messages") or [])):
         if not isinstance(message, HumanMessage):
@@ -492,25 +517,38 @@ def build_general_epi_agent_graph(
     pubmed_client: Any = None,
     pubmed_enabled: bool | None = None,
 ) -> CompiledStateGraph:
-    include_study_design = any(
-        isinstance(study.study_design, SearchableStudyDesignProvider)
-        for study in studies.values
+    config = build_general_agent_config(
+        model_profile=model_profile, service=service, studies=studies, runtime_root=runtime_root,
+        python_runtime=python_runtime, include_db_rag=include_db_rag, max_iterations=max_iterations,
+        activity_sink=activity_sink, web_search=web_search, pubmed_client=pubmed_client, pubmed_enabled=pubmed_enabled,
     )
-    registry = build_general_epi_agent_registry(
-        service=service,
-        python_runtime=python_runtime,
-        runtime_root=runtime_root,
-        include_db_rag=include_db_rag,
-        studies=studies,
-        web_search=web_search,
-        pubmed_client=pubmed_client,
-        pubmed_enabled=pubmed_enabled,
+    return build_epi_agent_graph(
+        state_schema=EpiAgentState, model=llm, config=config, checkpointer=checkpointer,
     )
+
+
+def build_general_agent_config(
+    *,
+    model_profile: ModelRuntimeProfile,
+    service: AttachmentReaderService,
+    studies: StudyRegistry,
+    runtime_root: str | Path | None,
+    python_runtime: Any | None = None,
+    include_db_rag: bool = True,
+    max_iterations: int = DEFAULT_EPI_AGENT_MAX_ITERATIONS,
+    activity_sink: ActivitySink = NULL_ACTIVITY_SINK,
+    web_search: Any = None,
+    pubmed_client: Any = None,
+    pubmed_enabled: bool | None = None,
+) -> EpiAgentRuntimeConfig:
+    """Share services within a graph, never a mutable study choice between requests."""
+    runtime = python_runtime or LocalPythonRuntime(runtime_root=runtime_root)
 
     def context_factory(
         state: dict[str, Any],
         config: RunnableConfig,
         artifact_store: StateArtifactStore,
+        visible: StudyRegistry,
     ) -> ToolContext:
         configurable = dict(config.get("configurable") or {})
         owner_user_id = str(
@@ -522,10 +560,12 @@ def build_general_epi_agent_graph(
             or ""
         ).strip()
         return ToolContext(
-            studies=studies,
+            studies=visible,
             artifact_store=artifact_store,
+            revision_studies=studies if visible is not studies else None,
             thread_id=conversation_thread_id,
             policy=None,
+            catalog_question=_catalog_question(state),
             thread_storage=(
                 UserStorageLayout(runtime_root).thread(
                     owner_user_id,
@@ -550,36 +590,49 @@ def build_general_epi_agent_graph(
             ),
         )
 
-    def context_prompt_factory(state: dict[str, Any]) -> str:
+    def context_prompt_factory(state: dict[str, Any], visible: StudyRegistry) -> str:
         return build_epi_agent_context_prompt(
             state,
             installed_study_context=render_installed_study_context(
-                studies,
+                visible,
                 max_chars=model_profile.routing_context_char_ceiling,
             ),
         )
 
-    return build_epi_agent_graph(
-        state_schema=EpiAgentState,
-        model=llm,
-        config=EpiAgentRuntimeConfig(
+    @lru_cache(maxsize=32)
+    def configuration(scope: PlanningScope) -> EpiAgentRuntimeConfig:
+        visible = scope.visible_studies(studies)
+        can_reconsider = bool(scope.study_id and (len(studies.values) > 1 or initial_scope(studies).mode == "discovery"))
+        data_tools = include_db_rag and scope.mode != "none"
+        provider = planning_provider(visible) if data_tools else None
+        registry = build_general_epi_agent_registry(
+            service=service, python_runtime=runtime, runtime_root=runtime_root,
+            include_db_rag=data_tools, studies=visible, web_search=web_search,
+            pubmed_client=pubmed_client, pubmed_enabled=pubmed_enabled, planning_mode=scope.mode,
+        )
+        if can_reconsider:
+            registry.register(ReconsiderStudies())
+        return EpiAgentRuntimeConfig(
             agent_name="epi_agent",
             system_prompt=build_general_system_prompt(
-                include_db_rag=include_db_rag,
-                include_study_design=include_study_design,
-                include_nhanes=any(nhanes_source_for(study) for study in studies.values),
+                include_db_rag=data_tools, scope=scope, can_reconsider=can_reconsider,
+                provider_guidance=provider.guidance(discovery=scope.mode == "discovery") if provider else "",
+                include_study_design=any(
+                    isinstance(s.study_design, SearchableStudyDesignProvider) for s in visible.values
+                ),
             ),
             registry=registry,
-            studies=studies,
-            context_factory=context_factory,
+            studies=visible,
+            context_factory=lambda state, config, store: context_factory(state, config, store, visible),
             activity_sink=activity_sink,
             completion_issues=epi_agent_completion_issues,
-            context_prompt_factory=context_prompt_factory,
+            context_prompt_factory=lambda state: context_prompt_factory(state, visible),
             model_profile=model_profile,
             max_iterations=max_iterations,
-        ),
-        checkpointer=checkpointer,
-    )
+        )
+
+    base = configuration(initial_scope(studies))
+    return replace(base, request_config=lambda state: configuration(planning_scope(state, studies)))
 
 
 def build_general_epi_agent_registry(
@@ -592,6 +645,7 @@ def build_general_epi_agent_registry(
     web_search: Any = None,
     pubmed_client: Any = None,
     pubmed_enabled: bool | None = None,
+    planning_mode: str | None = None,
 ) -> ToolRegistry:
     resolved_python_runtime = python_runtime or LocalPythonRuntime(
         runtime_root=runtime_root,
@@ -614,7 +668,7 @@ def build_general_epi_agent_registry(
                 else ()
             ),
             *(
-                build_db_rag_tool_registry(studies=studies).tools()
+                build_db_rag_tool_registry(studies=studies, planning_mode=planning_mode).tools()
                 if include_db_rag
                 else ()
             ),
@@ -635,5 +689,6 @@ __all__ = [
     "epi_agent_completion_issues",
     "build_epi_agent_context_prompt",
     "build_general_epi_agent_graph",
+    "build_general_agent_config",
     "build_general_epi_agent_registry",
 ]

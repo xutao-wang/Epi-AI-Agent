@@ -24,6 +24,7 @@ from api.review_rollout import check_saved_reviews
 from api.runtime import GraphBuildContext, ReportAgentApiRuntime, RuntimeSettings
 from api.schemas import RuntimeCapabilities, RuntimeCapability
 from api.server import create_app
+from db_rag.bedrock_rerank import BedrockReranker
 from db_rag.config import resolve_db_rag_reranker_model
 from db_rag.embedding_routes import EmbeddingRoute
 from db_rag.embedding_startup import (
@@ -36,7 +37,7 @@ from db_rag.session_studies import bind_session_studies
 from epi_agent.activity import NULL_ACTIVITY_SINK
 from epi_agent.studies import StudyRegistry
 from epi_agent.agent import build_general_epi_agent_registry
-from epi_agent.nhanes_mcp.provider import (
+from epi_agent.optional_provider import (
     bind_studies as bind_nhanes_studies, metadata_only_study_ids,
     source_for as nhanes_source_for,
 )
@@ -247,6 +248,7 @@ def build_application(
     if environ.get("REPORT_AGENT_WEB_SEARCH_PROVIDER", "").strip() == "agentcore":
         from utils.bedrock_search import AgentCoreWebSearch
         web_search_client = AgentCoreWebSearch(region_name=environ.get("AWS_REGION", "us-east-1"))
+    reranker_model = resolve_db_rag_reranker_model(environ)
     embedding_startup = initialize_embedding(environ)
     embedding_route = embedding_startup.route
     embedding_startup_status = assess_study_compatibility(
@@ -283,9 +285,15 @@ def build_application(
         settings: RuntimeSettings,
         context: GraphBuildContext,
     ):
+        rerank_options = {}
+        if reranker_model:
+            tracker = (cost_store.tracker(context.owner_user_id, context.thread_id)
+                       if cost_store is not None else None)
+            rerank_options["reranker"] = BedrockReranker(tracker=tracker, ledger=None)
         bound_studies = bind_session_studies(
-            studies,
+            configured_studies,
             embedding_route=embedding_route,
+            **rerank_options,
         )
         profile = catalog.registered_profiles[settings.model_name]
         llm_builder = (
@@ -313,7 +321,7 @@ def build_application(
             db_path=db_path,
             runtime_root=runtime_root_path,
             storage=context.storage,
-            studies=bind_nhanes_studies(bound_studies.studies, environ),
+            studies=bound_studies.studies,
             db_rag_readiness_by_study={**bound_studies.readiness, **mcp_readiness},
             db_rag_embedding_model=db_rag_embedding_model,
             max_iterations=max_iterations,
@@ -337,7 +345,7 @@ def build_application(
         "max_steps": DEFAULT_MAX_AUTO_STEPS,
         "timeout_seconds": default_profile.workflow_timeout_seconds,
         "db_rag_embedding_model": db_rag_embedding_model,
-        "db_rag_reranker_model": resolve_db_rag_reranker_model() or "disabled",
+        "db_rag_reranker_model": reranker_model or "disabled",
     }
     history_store = _history_store(db_path)
     report_runtime = ReportAgentApiRuntime(

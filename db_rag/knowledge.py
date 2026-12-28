@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel
+
 
 class StudyEvidenceChunk(BaseModel):
     id: str

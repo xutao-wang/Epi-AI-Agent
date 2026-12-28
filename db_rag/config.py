@@ -5,16 +5,14 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
+from db_rag.bedrock_rerank import MODEL_ID
 from study_package.manifest import StudyPackageManifest, resolve_package_path
 from utils.env_loader import load_app_environment
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 EMBEDDING_MODEL = "OpenAI/text-embedding-3-large"
-SUPPORTED_DB_RAG_EMBEDDING_MODELS = (
-    EMBEDDING_MODEL,
-)
-SUPPORTED_DB_RAG_RERANKER_MODELS: tuple[str, ...] = ()
+SUPPORTED_DB_RAG_RERANKER_MODELS: tuple[str, ...] = (MODEL_ID,)
 DEFAULT_DB_RAG_REQUEST_TIMEOUT_SECONDS = 75.0
 
 
@@ -83,14 +81,20 @@ def resolve_db_rag_request_timeout_seconds() -> float:
     return timeout
 
 
-def resolve_db_rag_reranker_model() -> str | None:
-    load_app_environment(PROJECT_ROOT)
-    model = str(os.getenv("DB_RAG_RERANKER_MODEL", "") or "").strip()
+def resolve_db_rag_reranker_model(environ: Mapping[str, str] | None = None) -> str | None:
+    if environ is None:
+        load_app_environment(PROJECT_ROOT)
+        environ = os.environ
+    model = str(environ.get("DB_RAG_RERANKER_MODEL", "") or "").strip()
     if not model:
         return None
     if model not in SUPPORTED_DB_RAG_RERANKER_MODELS:
         supported = ", ".join(SUPPORTED_DB_RAG_RERANKER_MODELS)
         raise ValueError(f"Unsupported DB_RAG_RERANKER_MODEL '{model}'. Supported values: {supported}.")
+    region = next((environ[key].strip() for key in ("BEDROCK_REGION", "AWS_REGION", "AWS_DEFAULT_REGION")
+                   if environ.get(key, "").strip()), "us-east-1")
+    if region != "us-east-1":
+        raise ValueError("Bedrock reranking requires us-east-1.")
     return model
 
 

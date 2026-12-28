@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import chromadb
 
 from db_rag.catalog import (
+    CatalogReranker,
     SemanticSchemaCatalog,
     UnavailableSemanticSchemaCatalog,
     load_full_schema_catalog,
@@ -22,7 +23,9 @@ from db_rag.local_knowledge import (
 )
 from db_rag.readiness import DbRagReadiness, resolve_db_rag_readiness
 from db_rag.vectorstore import OpenAIEmbeddingFunction
+from study_package.manifest import BEDROCK_COHERE_EMBEDDING_MODEL
 from epi_agent.studies import StudyBundle, StudyRegistry
+from epi_agent.optional_provider import source_for as mcp_source_for
 
 
 @dataclass(frozen=True)
@@ -51,7 +54,7 @@ def _unavailable_study(
 ) -> StudyBundle:
     return replace(
         study,
-        catalog=UnavailableSemanticSchemaCatalog(
+        catalog=None if study.db_rag_paths is None and mcp_source_for(study) else UnavailableSemanticSchemaCatalog(
             catalog_data,
             default_source_id=study.source_id,
             embedding_model=embedding_route.model,
@@ -82,6 +85,7 @@ def bind_session_studies(
     studies: StudyRegistry,
     *,
     embedding_route: EmbeddingRoute | None = None,
+    reranker: CatalogReranker | None = None,
     api_key: str = "",
     expected_embedding_model: str = EMBEDDING_MODEL,
 ) -> BoundStudyRegistry:
@@ -233,6 +237,11 @@ def bind_session_studies(
                     catalog_data,
                     table_collection=table_collection,
                     column_collection=column_collection,
+                    retrieval_design=(getattr(study.study_design, "retrieval_design", None)
+                                      if study.matches_design(study.study_design) else None),
+                    reranker=(reranker if embedding_route.provider == "bedrock"
+                              and paths.embedding_model == BEDROCK_COHERE_EMBEDDING_MODEL
+                              and mcp_source_for(study) is None else None),
                     embedding_function=embedder,
                     default_source_id=study.source_id,
                     embedding_model=paths.embedding_model,

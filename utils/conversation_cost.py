@@ -244,6 +244,17 @@ class ConversationCostTracker:
             self.store._lost_call(self.owner_user_id, self.thread_id)
             return None
 
+    def cancel_pending_search(self, identifier: str) -> None:
+        """Remove only this thread's pending entry when no search was dispatched."""
+        try:
+            with self.store._connect() as connection:
+                connection.execute(
+                    "DELETE FROM conversation_search_calls WHERE id=? AND owner_user_id=? "
+                    "AND thread_id=? AND status='pending'",
+                    (identifier, self.owner_user_id, self.thread_id))
+        except (OSError, sqlite3.Error):
+            self.store._lost_call(self.owner_user_id, self.thread_id)
+
     def finish(self, identifier: str | None, cost_usd: Decimal | None):
         if identifier is None:
             return

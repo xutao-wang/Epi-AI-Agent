@@ -46,7 +46,6 @@ SourceCode = Annotated[
     str,
     StringConstraints(min_length=1, max_length=100_000),
 ]
-_MAX_CUSTOM_MESSAGE_CHARS = 12_000
 _DATASET_METADATA_FIELDS = (
     "dataset_id",
     "dataset_kind",
@@ -131,7 +130,7 @@ def _result_message(run: AnalysisRun) -> str:
         ensure_ascii=True,
         separators=(",", ":"),
         sort_keys=True,
-    )[:_MAX_CUSTOM_MESSAGE_CHARS]
+    )
 
 
 class RunCustomPythonTool:

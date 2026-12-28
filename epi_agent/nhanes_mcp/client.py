@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
@@ -11,6 +12,12 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from epi_agent.protocol import ToolExecutionError
+
+
+@dataclass(frozen=True)
+class CodebookFailure:
+    """A per-table MCP rejection, distinct from a broken session."""
+    reason: str
 
 
 def server_parameters(source, job: Path | None = None):
@@ -38,7 +45,16 @@ async def _run(source, calls, job):
                 for name, arguments in calls:
                     result = await session.call_tool(name, arguments)
                     if result.isError:
-                        raise ValueError(result.content[0].text[:400])
+                        message = result.content[0].text[:400]
+                        if name != "table_codebook":
+                            raise ValueError(message)
+                        # Only independent metadata lookups can partially succeed.
+                        # Never forward raw server diagnostics as codebook content.
+                        reason = ("Wrong table name for this release"
+                                  if "Use the exact CDC table name" in message
+                                  else "Codebook could not be read")
+                        results.append(CodebookFailure(reason))
+                        continue
                     results.append(json.loads(result.content[0].text))
     return results
 

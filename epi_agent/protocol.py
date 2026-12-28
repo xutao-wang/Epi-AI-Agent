@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from copy import deepcopy
 import json
 import re
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel
+from utils.runtime_defaults import MAX_MODEL_TOOL_MESSAGE_CHARS as _MAX_MODEL_TOOL_MESSAGE_CHARS
 from utils.user_storage import ThreadStorageScope
 
 if TYPE_CHECKING:
@@ -73,12 +74,17 @@ class ToolSpec:
     read_only: bool = True
     interrupting: bool = False
     evidence_capabilities: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if _TOOL_NAME_PATTERN.fullmatch(self.name) is None:
             raise ValueError(
                 "Tool name must match ^[a-zA-Z0-9_-]{1,64}$"
             )
+
+    def input_model(self, arguments: dict[str, Any]) -> type[BaseModel]:
+        """Use the advertised schema unless a tool recognizes a historical payload."""
+        return self.args_model
 
     def model_schema(
         self,
@@ -122,7 +128,6 @@ class ToolResult:
     conversation_review_decision: ReviewDecisionFields | None = None
 
 
-_MAX_MODEL_TOOL_MESSAGE_CHARS = 12_000
 _MAX_MODEL_ARTIFACT_REFS = 100
 _MAX_MODEL_ARTIFACT_REF_FIELD_CHARS = 512
 _MAX_MODEL_ARTIFACT_VERSION = (2**63) - 1
@@ -416,6 +421,10 @@ class ToolContext:
     authorized_attachment_ids: tuple[str, ...] = ()
     current_attachment_ids: tuple[str, ...] = ()
     analysis_review_feedback_history: tuple[dict[str, Any], ...] = ()
+    catalog_question: str = field(default="", repr=False)
+    # Only for resolving an existing approved predecessor during an authorized
+    # cross-release revision. Discovery and execution use studies exclusively.
+    revision_studies: StudyRegistry | None = field(default=None, repr=False)
 
 
 def require_context_study(context: ToolContext, study_id: str) -> StudyBundle:

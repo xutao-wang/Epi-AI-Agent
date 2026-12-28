@@ -19,6 +19,7 @@ from db_rag.catalog_relationships import (
 from db_rag.local_knowledge import LocalPublicationKnowledge
 from db_rag.relationships import build_relationship_inventory
 from db_rag.study_design import LocalStudyDesign
+from db_rag.structural_fields import load_retrieval_design
 
 from .manifest import (
     LegacyStudyDesignManifest,
@@ -266,6 +267,8 @@ def _validate_markdown_study_design(
             raise ValueError(
                 f'STUDY_DESIGN_UNSAFE_ENTRY: "{relative_path}" is not a regular file.'
             )
+        if relative_path == "retrieval.json":
+            continue
         if path.suffix != ".md":
             warnings.append(
                 PackageWarning(
@@ -311,6 +314,21 @@ def validate_staged_package(
             relationship_spec=relationship_spec,
         )
         inventory.validate_declared_relationships()
+        physical = {table.table: set(table.columns) for table in inventory.tables}
+        for kind in ("tables", "columns"):
+            for row in catalog[kind]:
+                if not isinstance(row, dict):
+                    raise ValueError(f"Invalid database.catalog {kind} entry")
+                if row.get("runtime_available") is False:
+                    continue
+                if any(row.get(k) and row[k] != manifest.database.source_id
+                       for k in ("source", "source_id")):
+                    raise ValueError("database.catalog references a different source")
+                table = row.get("table")
+                if table not in physical:
+                    raise ValueError(f"Missing DuckDB table {table}")
+                if kind == "columns" and row.get("column") not in physical[table]:
+                    raise ValueError(f"Missing DuckDB column {table}.{row.get('column')}")
         _validate_index(resolved["database.index"])
     if manifest.knowledge is not None:
         _validate_knowledge(resolved["knowledge.root"])
@@ -321,6 +339,10 @@ def validate_staged_package(
                 manifest,
             )
         else:
+            load_retrieval_design(
+                resolved["study_design.root"], manifest.study_id,
+                manifest.database.source_id, catalog if data_enabled else None,
+            )
             return _validate_markdown_study_design(
                 resolved["study_design.root"],
                 resolved.get("database.index"),

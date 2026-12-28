@@ -82,6 +82,12 @@ def _design_hit(value: Any, *, study_id: str) -> dict[str, object]:
 def _search(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
     study = require_context_study(context, arguments["study_id"])
     provider = study.study_design
+    if not study.matches_design(provider):
+        raise ToolExecutionError(
+            "STUDY_DESIGN_EVIDENCE_INVALID",
+            "The study design belongs to another study or package version.",
+            recoverable=True,
+        )
     if not isinstance(provider, SearchableStudyDesignProvider):
         raise ToolExecutionError(
             "STUDY_DESIGN_SEARCH_UNAVAILABLE",
@@ -125,6 +131,7 @@ def _search(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
         )
     content = {
         "study_id": study.study_id,
+        "package_version": study.package_version,
         "query": arguments["query"],
         "retrieval_mode": outcome.status.mode,
         "embedding": outcome.status.as_dict(),
@@ -137,6 +144,8 @@ def _search(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
             "thread_id": context.thread_id,
             "producer": "study-design-search",
             "study_id": study.study_id,
+            "package_version": study.package_version,
+            "source_ids": sorted(study.data_sources),
         },
         summary=f"{len(hits)} study-design hits",
     )

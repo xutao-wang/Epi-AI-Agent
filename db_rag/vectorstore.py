@@ -7,14 +7,9 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from utils.env_loader import load_app_environment
 from utils.performance import timing_stage
 
-from .config import EMBEDDING_MODEL, resolve_db_rag_request_timeout_seconds
-
-
-class RerankerUnavailable(RuntimeError):
-    """A requested reranker is unavailable in the OpenAI-only application."""
+from .config import resolve_db_rag_request_timeout_seconds
 
 
 class OpenAIEmbeddingFunction:
@@ -130,18 +125,6 @@ class OpenAIEmbeddingFunction:
                 while len(self._query_cache) > self._QUERY_CACHE_SIZE:
                     self._query_cache.popitem(last=False)
         return [list(vectors[key]) for key in cache_keys]
-
-
-class OpenAIReranker:
-    def __init__(self, model: str | None):
-        if str(model or "").strip():
-            raise ValueError(
-                "DB-RAG reranking is disabled in the OpenAI-only application."
-            )
-
-    def rerank(self, query: str, documents: list[str]) -> list[float]:
-        del query
-        return [0.0] * len(documents)
 
 
 def build_chroma(

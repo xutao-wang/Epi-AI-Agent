@@ -117,6 +117,17 @@ def test_support_fields_are_allowed_without_becoming_outputs(runtime, sql):
     assert validate_extraction_sql(sql=sql, database_path=database, approved_tables=['participants'], approved_columns=fields, approved_output_columns=fields[:2]).sql == sql
 
 
+def test_sql_join_cannot_silently_drop_conditions(runtime):
+    context, reference, _, _ = runtime
+    raw = context.artifact_store.require(reference).content
+    op, = raw["operations"]
+    op.update(name="join", right_table="other", join_type="left")
+    op["key_pairs"] = [{"left_column": "id", "right_column": "id", "predicate": "age > 55"}]
+    with pytest.raises(ToolExecutionError) as failure:
+        build_db_rag_tool_registry().invoke("dbrag-save_dataset_plan", {"plan": raw}, context=context)
+    assert failure.value.code == "PLAN_JOIN_UNSUPPORTED"
+
+
 def test_native_generic_study_preserves_historical_join_reference_serialization(runtime):
     context, reference, _, _ = runtime
     raw = context.artifact_store.require(reference).content

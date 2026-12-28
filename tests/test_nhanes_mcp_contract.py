@@ -184,7 +184,7 @@ def test_reject_ambiguous_outer_filters_on_reduced_sources(column):
 def test_any_match_review_explains_missing_and_absent_participants(tmp_path, monkeypatch):
     import duckdb
     import pandas as pd
-    from epi_agent.db_rag.reviews import _nhanes_review_details
+    from epi_agent.nhanes_mcp.review import review_details
     from epi_agent.nhanes_mcp import workflow
     from test_nhanes_mcp_extraction import context, STUDY
     ctx = context(tmp_path)
@@ -206,7 +206,7 @@ def test_any_match_review_explains_missing_and_absent_participants(tmp_path, mon
         connection.register("RXQ_RX_J", pd.DataFrame({"SEQN": [1,2,3], "RXDDRUG": ["A","B",None]}))
         rows = dict(connection.execute(sql).fetchall())
     assert rows == {1: 1, 2: 0, 3: 0, 4: None}
-    text = _nhanes_review_details(plan, ctx)
+    text = review_details(plan, ctx)
     assert "missing" in text and "no source record" in text
 
 

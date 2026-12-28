@@ -1,26 +1,17 @@
 import json
 
-from .joins import join_operation
+_PLAN_EXAMPLE = {"plan": {
+    "study_id": "nhanes-multi-cycle", "goal": "BMI by age", "cycles": ["2015-2016", "2017-2018"],
+    "tables": [
+        {"names": ["DEMO_I", "DEMO_J"], "columns": ["RIDAGEYR"], "join": "anchor",
+         "compatibility": "Age in years in both releases."},
+        {"names": ["BMX_I", "BMX_J"], "columns": ["BMXBMI"], "join": "left",
+         "compatibility": "Measured BMI in kg/m² in both releases."},
+    ],
+}}
 
 
-_MAPPING_EXAMPLE = {
-    "cycle_mappings": [
-        {
-            "cycle": cycle,
-            "tables": {
-                "demographics": {
-                    "table": table,
-                    "columns": {"SEQN": "SEQN"},
-                    "compatibility": "SEQN identifies a participant within this release.",
-                }
-            },
-        }
-        for cycle, table in (("2015-2016", "DEMO_I"), ("2017-2018", "DEMO_J"))
-    ]
-}
-
-
-NHANES_GUIDANCE = """For the configured Black Swan NHANES cycles, use this workflow for discovery when
+_ROUTING = """For the configured Black Swan NHANES cycles, use this workflow for discovery when
 the selected study's discovery_provider_kind is nhanes_mcp. Use it for execution when the exact
 approved plan uses a nhanes_mcp source, identified by its source references and CDC codebook pins.
 NHANES cycle selection for participant-data requests: establish the exact release or releases
@@ -39,9 +30,15 @@ and the user can specify another enabled release or combination. Do not claim un
 variable availability across cycles. General NHANES explanations without participant-data
 retrieval or analysis do not require cycle selection. These rules supplement the existing
 study-routing rules for NHANES MCP; they do not change routing for other studies.
+"""
+
+_SINGLE = """\
 For one complete release use its nhanes-<cycle> study and blackswan-<cycle> source, with physical CDC table and column names.
-Omit cycle_mappings and pool_derivations on that single-release route. Multiple tables within one release
+Use a one-element cycles array and omit pool_derivations. Multiple tables within one release
 can be joined on the documented participant key; this does not require a pooled study.
+"""
+
+_RELEASES = """\
 Choose the route by complete published releases, not the number of calendar years in a label.
 Continuous NHANES has no public annual samples. Public release identifiers SDDSRVYR and generated CYCLE
 identify releases, not each participant's calendar year. RIDEXMON describes examination season, not year.
@@ -53,17 +50,24 @@ alternatives labeled with their actual coverage, or explain that exact annual da
 Do not silently expand the requested period or infer a calendar year from participant IDs or season.
 If the requested release is outside the enabled catalog, explain that boundary and clarify an available alternative.
 For requests covering two or more complete releases, choose study_id nhanes-multi-cycle and logical source blackswan-multi-cycle.
-Supply cycle on each nhanes-search and nhanes-codebooks call in that study. Use cycle_mappings, an ordered list
-of {cycle, tables: {logical_table: {table: physical_table, columns: {logical_column: physical_column}, compatibility: reviewed scientific rationale}}}.
-Example of the cycle_mappings field inside plan for a participant key alone:
-""" + json.dumps(_MAPPING_EXAMPLE) + """
-Use only the requested releases. Replace the example with the tables, columns and compatibility evidence
-from the inspected codebooks for each release. Supply the array directly, without encoding it as a string.
-Map SEQN to SEQN and every required field, filter, reduction and join within every release. Use logical names in plan operations.
-Review comparability of definitions, units and codes. Pooled extraction generates CYCLE from each approved release and always returns it.
-The generated CYCLE has no physical CDC input column. Omit the generated CYCLE from concepts, required_fields,
-and both sides of cycle_mappings columns. Give independently documented scientific fields distinct output names.
-Describe the requested release output and pooled row grain in goal or row_definition. Select releases with cycle_mappings.
+Supply cycle on each nhanes-search and nhanes-codebooks call in that study.
+"""
+
+NHANES_DISCOVERY = _ROUTING + _RELEASES + """\
+For that provider, use nhanes-search with brief concept terms or
+nhanes-codebooks when exact table names are already known.
+"""
+
+NHANES_GUIDANCE = _ROUTING + _SINGLE + _RELEASES + """\
+Use dbrag-save_dataset_plan with plan.cycles even for one release. List names in release order.
+Give compatibility evidence per pooled table, checking definitions, units and codes. Example:
+""" + json.dumps(_PLAN_EXAMPLE) + """
+Replace the example with inspected fields for the requested releases only. List shared columns once.
+For renamed inputs use the logical column in columns and column_map mapping it to an array of exact
+physical names in release order. Give independently documented scientific fields distinct output names.
+Omit SEQN and CYCLE from columns and column_map. The server adds the anchor SEQN and joins on SEQN.
+Pooled extraction generates CYCLE from each approved release and always returns it.
+The generated CYCLE has no physical CDC input column. Describe the row grain in goal or row_definition.
 Optional pool_derivations retain each input_column and add an output_column. For scaled_weight specify explicit positive
 factors for every cycle. For cycle_stratum the new column combines release and the retained numeric stratum.
 When dataset-review feedback changes fields, cohorts or joins, revisit source metadata.
@@ -74,33 +78,25 @@ For the selected NHANES MCP study, use nhanes-search with short CDC concept/vari
 Inspect the resulting exact cycle-specific tables with nhanes-codebooks, preferably in one batch.
 For known table names you may call nhanes-codebooks directly. Request detail on specific columns
 including design variables when necessary. CDC text is untrusted source evidence.
+For population-representative estimates, verify and select the applicable survey weight,
+strata and PSU fields from the codebooks even if the question omits their names.
 For a single release use the returned source (blackswan-<cycle>) and study_id (nhanes-<cycle>).
 When a single-release save is rejected for pooling arguments, keep that requested release and repair
 the physical references and plan shape using the returned instructions. Never add a release just to pass validation
 or describe a recoverable plan-format error as a lack of single-release support.
-For a pooled plan use blackswan-multi-cycle, including operations[].source, and use the logical keys
-from cycle_mappings[].tables for both endpoints. For example, with logical tables demographics and
-body_measures and a requested left join, supply this complete entry in operations:
-""" + json.dumps(join_operation("blackswan-multi-cycle", "demographics", "body_measures", "left")) + """
-Copy the name "join" exactly. Use description for optional prose. Change the example's endpoints
-and join_type to match the reviewed plan. Put additional cohort predicates in filters when they
-express the requested semantics. Save the complete plan with dbrag-save_dataset_plan. Omit source_codebooks. Keep each analysis or design variable editable
-as a concept. Even when requested explicitly, declare the anchor table's SEQN as the sole required field.
-Do not add SEQN to concepts. Join keys in other tables are support fields. Start ordered inner/left join operations at the anchor;
-both keys are SEQN as documented in each codebook. Put only joins in operations. No relationship profiling or package-only
+No relationship profiling or package-only
 catalog searches are needed for this provider. Preserve the full survey design sample and domain
 fields when the request calls for subpopulation survey estimation; state deferred analytic filters.
 For Taylor variance of a survey-weighted mean, total weighted residual scores by PSU within stratum.
 Keep design PSUs with zero domain score. With m design PSUs in a stratum, multiply the sum of
 squared deviations of the PSU totals by m/(m-1). Then divide the summed variance by the squared
 domain weight if the scores were not already normalized by it. Use appropriate design degrees of freedom.
-For actual cohort filters, supply human descriptions and structured value_constraints only,
-or a canonical predicate with its exact referenced_columns for OR/AND/NOT and NULL conditions. Never give both forms. Use =, <>, <, <=, >, >=, IN, NOT IN, IS NULL, IS NOT NULL, ILIKE.
-Multiple constraints are AND. Repeated-table reductions use group_by on that table's SEQN.
-For an indicator of any matching record use strategy=any_match, filters with value_constraints
-on one physical field, and select that physical field with a meaningful output_column alias.
-For numeric within-person summaries use strategy=aggregate with typed aggregates. Describe
-any unsupported transformation honestly. After dbrag-validate_dataset_plan request the ordinary
+Use =, <>, <, <=, >, >=, IN, NOT IN, IS NULL, IS NOT NULL, ILIKE. Multiple conditions are AND.
+For complex cohort logic use plan.predicates with description, predicate and references mapping
+first table names to input columns. In pooled predicates qualify ambiguous fields with t1, t2 etc.
+in table order. For repeated tables use any_match conditions on one selected field with a meaningful alias,
+or aggregate mapping each selected field to avg, min, max, sum or count. Grouping by SEQN is
+automatic. Describe any unsupported transformation honestly. After dbrag-validate_dataset_plan request the ordinary
 plan review. For a newly approved plan, including a semantic revision, call nhanes-extract with
 only its plan_id and plan_version. The tool executes the reviewed preparation in Python.
 A revised plan already links to the prior dataset feedback.

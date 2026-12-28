@@ -90,6 +90,25 @@ function renderReview(value = interrupt()) {
 }
 
 describe("AnalysisResultReview", () => {
+  it("warns the reviewer when only part of the script is available", () => {
+    const review = interrupt();
+    review.view.specification.code_truncated = true;
+    renderReview(review);
+    expect(screen.getByRole("alert")).toHaveTextContent(/only part of the code/i);
+  });
+
+  it("copies the complete script beyond the old 8,000-character cutoff", async () => {
+    const review = interrupt();
+    const code = "#" + "x".repeat(9000) + "\nprint('last line')\n";
+    review.view.specification.code = code;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    renderReview(review);
+    fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(code));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("keeps the review panel within the assistant chat width", () => {
     const styles = readFileSync("src/styles.css", "utf8");
 
@@ -148,19 +167,19 @@ describe("AnalysisResultReview", () => {
     const codeDetails = screen.getByText("Code").closest("details");
     const outputDetails = screen.getByText("Output").closest("details");
     fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(
+    expect(await screen.findByRole("button", { name: "Code copied" })).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(
       "print('Kaplan-Meier estimates')",
-    ));
+    );
     expect(codeDetails).toHaveAttribute("open");
-    expect(screen.getByRole("button", { name: "Code copied" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
-    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(
+    expect(await screen.findByRole("button", { name: "Output copied" })).toBeInTheDocument();
+    expect(writeText).toHaveBeenLastCalledWith(
       "Kaplan-Meier estimates\nLog-rank p-value=0.031\nCox HR=1.41",
-    ));
+    );
     expect(outputDetails).toHaveAttribute("open");
     expect(screen.getByRole("button", { name: "Code copied" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Output copied" })).toBeInTheDocument();
   });
 
   it("returns copied feedback to the copy state after two seconds", async () => {

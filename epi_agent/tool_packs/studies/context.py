@@ -4,7 +4,8 @@ import json
 import logging
 from typing import Any
 
-from epi_agent.nhanes_mcp.provider import BlackSwanSource, source_for
+from db_rag.structural_fields import catalog_design_for
+from epi_agent.optional_provider import is_nhanes_source, source_for
 from epi_agent.runtime import ContextPromptError
 from epi_agent.studies import StudyBundle, StudyDataSource, StudyRegistry
 
@@ -25,9 +26,15 @@ def _unavailable(error: str) -> dict[str, Any]:
     }
 
 
-def _overview_evidence(study: StudyBundle) -> dict[str, Any]:
+def _overview_evidence(study: StudyBundle, *, discovery: bool) -> dict[str, Any]:
     provider = study.study_overview
+    if not study.matches_design(provider):
+        return _unavailable("Study overview belongs to another study or package version.")
     render_context = getattr(provider, "render_context", None)
+    # Providers may supply a neutral summary for discovery and other
+    # backends. Ordinary package overviews always render in full.
+    if discovery or provider is not source_for(study) or len(study.data_sources) > 1:
+        render_context = getattr(provider, "render_discovery_context", render_context)
     if not callable(render_context):
         return _unavailable(
             "This installed study does not provide overview.md routing evidence.",
@@ -50,7 +57,7 @@ def _overview_evidence(study: StudyBundle) -> dict[str, Any]:
 
 
 def _source_provider_kind(source: StudyDataSource) -> str | None:
-    if isinstance(source, BlackSwanSource):
+    if is_nhanes_source(source):
         return "nhanes_mcp"
     # SQL execution resolves its approved source by the path attribute.
     if getattr(source, "path", None) is not None:
@@ -58,7 +65,7 @@ def _source_provider_kind(source: StudyDataSource) -> str | None:
     return None
 
 
-def _entry(study: StudyBundle) -> dict[str, Any]:
+def _entry(study: StudyBundle, *, discovery: bool) -> dict[str, Any]:
     sources = {
         source_id: _source_provider_kind(source)
         for source_id, source in study.data_sources.items()
@@ -69,13 +76,16 @@ def _entry(study: StudyBundle) -> dict[str, Any]:
         discovery_provider_kind = "nhanes_mcp"
     elif callable(getattr(study.catalog, "search_many", None)):
         discovery_provider_kind = "sql"
+    design = catalog_design_for(study)
     return {
+        **({"catalog_support": design.options()} if design and discovery_provider_kind == "sql" else {}),
         "study_id": study.study_id,
+        **({"package_version": study.package_version} if study.package_version else {}),
         "label": study.label,
         "primary_source_id": study.source_id if study.source_id in sources else None,
         "discovery_provider_kind": discovery_provider_kind,
         "sources": sources,
-        **_overview_evidence(study),
+        **_overview_evidence(study, discovery=discovery),
     }
 
 
@@ -88,19 +98,30 @@ def render_installed_study_context(
         "context_kind": "installed_study_routing_evidence",
         "study_count": len(studies.values),
         "studies": [
-            _entry(study)
+            _entry(study, discovery=len(studies.values) > 1)
             for study in sorted(
                 studies.values,
                 key=lambda item: item.study_id,
             )
         ],
     }
-    rendered = json.dumps(
-        payload,
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    def encode(value):
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+    rendered = encode(payload)
+    if len(rendered) > max_chars:
+        # Preserve every complete overview. Drop whole optional dictionaries,
+        # largest first, so one package cannot crowd out all smaller ones.
+        optional = sorted(
+            (entry for entry in payload["studies"] if "catalog_support" in entry),
+            key=lambda entry: len(encode(entry["catalog_support"])), reverse=True,
+        )
+        for entry in optional:
+            del entry["catalog_support"]
+            _LOGGER.warning("Routing limit omitted catalog support for %s", entry["study_id"])
+            rendered = encode(payload)
+            if len(rendered) <= max_chars:
+                break
     if len(rendered) > max_chars:
         raise StudyRoutingContextError(
             "Complete installed-study routing context exceeds the configured "

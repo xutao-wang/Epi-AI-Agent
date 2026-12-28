@@ -4,12 +4,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from epi_agent.optional_provider import NhanesSource, source_for
 from epi_agent.studies import StudyBundle, StudyRegistry
 from .client import run_session
 
 
 @dataclass(frozen=True)
-class BlackSwanSource:
+class BlackSwanSource(NhanesSource):
     cycle: str
     cache: Path
     data_dir: Path | None
@@ -20,31 +21,54 @@ class BlackSwanSource:
         from .transform import reject
         if self.cycles:
             if cycle not in self.cycles:
-                reject(f"Select an enabled cycle from {', '.join(self.cycles)}")
+                reject("For nhanes-multi-cycle supply one cycle per call as a single string. "
+                       f"Select an enabled cycle from {', '.join(self.cycles)}")
             return replace(self, cycle=cycle, cycles=())
         if cycle and cycle != self.cycle:
             reject("Cycle differs from the bound study")
         return self
 
-    def render_context(self):
+    def render_discovery_context(self):
         if self.cycles:
-            return (f"NHANES multi-cycle planning across {', '.join(self.cycles)}. "
-                    f"Use {self.source_id} and reviewed cycle_mappings for two or more complete releases.")
+            return (f"NHANES multi-cycle study across {', '.join(self.cycles)}. "
+                    "Use this study for two or more complete survey releases.")
         from .cycles import releases
         label = releases()[self.cycle].get("label", self.cycle)
         return (f"CDC National Health and Nutrition Examination Survey (NHANES), United States, {label}. "
-                "Black Swan provides public CDC cycle-specific variable listings, codebooks and approved source files. "
-                f"For this single release use study_id nhanes-{self.cycle}, source {self.source_id}, "
-                "and physical CDC table/column names without cycle_mappings or pool_derivations. "
-                "Multiple component tables can be joined within this release.")
+                "Multiple component tables can be joined within this single release.")
+
+    def render_context(self):
+        coverage = self.render_discovery_context()
+        if self.cycles:
+            return (f"{coverage} For {self.source_id}, list requested releases in plan.cycles. "
+                    "Give table names in release order, columns and compatibility evidence per table. "
+                    "Use column_map for renamed fields.")
+        return (f'{coverage} Black Swan provides public CDC cycle-specific variable listings, codebooks and approved '
+                f'source files. Use plan.cycles ["{self.cycle}"] and physical CDC table names and columns '
+                f'from {self.source_id}.')
 
     @property
     def source_id(self):
         return f"blackswan-{self.cycle}"
 
+    def expand_plan(self, plan):
+        from .planning import expand_cycles
+        return expand_cycles(plan, self)
 
-def source_for(study):
-    return next((source for source in study.data_sources.values() if isinstance(source, BlackSwanSource)), None)
+
+def guidance(*, discovery: bool):
+    from .guidance import NHANES_DISCOVERY, NHANES_GUIDANCE
+    return NHANES_DISCOVERY if discovery else NHANES_GUIDANCE
+
+
+def plan_arguments():
+    from .planning import ReleaseSaveArguments
+    return ReleaseSaveArguments
+
+
+def tools():
+    from .workflow import tools as registered_tools
+    return registered_tools()
 
 
 def source_for_plan(study, plan):

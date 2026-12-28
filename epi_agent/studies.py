@@ -46,6 +46,13 @@ class StudyBundle:
     db_rag_paths: object | None = None
     study_overview: StudyDesignProvider | None = None
 
+    def matches_design(self, provider: StudyDesignProvider | None) -> bool:
+        """Check declared package identities. Some runtime providers have no package."""
+        return (
+            getattr(provider, "study_id", self.study_id) == self.study_id
+            and getattr(provider, "package_version", self.package_version) == self.package_version
+        )
+
 
 class StudyRegistry:
     def __init__(self, studies: Iterable[StudyBundle] = ()) -> None:

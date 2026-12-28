@@ -9,6 +9,8 @@ DEFAULT_TEMPERATURE = 0.0
 DEFAULT_TOP_P = 1.0
 
 DEFAULT_EPI_AGENT_MAX_ITERATIONS = 50
+# Includes JSON escaping, the tool message envelope and artifact references.
+MAX_MODEL_TOOL_MESSAGE_CHARS = 32_000
 DEFAULT_MAX_AUTO_STEPS = 4
 
 def configured_epi_agent_max_iterations(

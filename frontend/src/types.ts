@@ -318,6 +318,17 @@ export interface ReviewFilter {
   value_constraints?: ReviewFilterConstraint[];
 }
 
+export interface ReviewReduction {
+  table: string;
+  source: string;
+  group_by: ReviewFilterReference[];
+  strategy?: string;
+  order_by?: ReviewFilterReference;
+  tie_breakers?: ReviewFilterReference[];
+  aggregates?: Array<{ field: ReviewFilterReference; function: string }>;
+  filters?: ReviewFilter[];
+}
+
 export interface ReviewRelationshipKeyPair {
   left_column: string;
   right_column: string;
@@ -357,6 +368,8 @@ export interface ReviewArtifactIdentity {
 export interface DatasetPlanReviewView {
   dataset_title: string;
   goal: string;
+  row_definition?: string;
+  reductions?: ReviewReduction[];
   cycles?: string[];
   warnings?: string[];
   technical_details?: string;

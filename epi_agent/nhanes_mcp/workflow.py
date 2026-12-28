@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, WithJsonSchema
 
 from db_rag.catalog import SchemaCatalog
 from db_rag.service.models import ValidatedExtractionSql
@@ -20,12 +20,17 @@ from epi_agent.metadata_evidence import record_mcp_pages
 from epi_agent.protocol import ArtifactRef, ToolExecutionError, ToolResult, ToolSpec, require_context_study
 from . import provider
 from . import cycles, preparation
+from .client import CodebookFailure
 from .transform import compile_plan, reject
 
 Table = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]{0,39}$")]
+_TABLE_NAME = TypeAdapter(Table)
+# Advertise the same exact-name constraint, but check each item before dispatch
+# so a bad identifier cannot discard the rest of a metadata request.
+RequestedTable = Annotated[str, WithJsonSchema(_TABLE_NAME.json_schema())]
 
 
-class Search(db.CatalogSearchArguments):
+class Search(db.SearchArguments):
     cycle: str | None = None
 
 
@@ -33,7 +38,7 @@ class Codebooks(BaseModel):
     model_config = ConfigDict(extra="forbid")
     study_id: str
     cycle: str | None = None
-    tables: list[Table] = Field(min_length=1, max_length=8)
+    tables: list[RequestedTable] = Field(min_length=1, max_length=8)
     columns: list[Table] = Field(default_factory=list, max_length=60, description="Return detailed coding for these fields. All fields are registered.")
     offset: int = Field(default=0, ge=0)
     value_offset: int = Field(default=0, ge=0, description="Continue value labels for a single named column.")
@@ -86,17 +91,52 @@ def search(arguments, context):
     return record_mcp_pages(context, observation, study, source, [result], arguments)
 
 
+def _request_codebooks(source, tables):
+    calls, failures, books = [], [], []
+    seen = set()
+    for index, table in enumerate(tables):
+        if table in seen:
+            continue
+        seen.add(table)
+        try:
+            _TABLE_NAME.validate_python(table)
+        except ValidationError:
+            failures.append({"index": index, "reason": "Use an exact uppercase CDC table name"})
+            continue
+        calls.append(("table_codebook", {"cycle": source.cycle, "table": table}))
+    replies = provider.run_session(source, calls) if calls else []
+    for (_, request), reply in zip(calls, replies, strict=True):
+        if isinstance(reply, CodebookFailure):
+            failures.append({"table": request["table"], "reason": reply.reason})
+        else:
+            books.append(reply)
+    if not failures:
+        return books, {}
+    details = {
+        "failed_tables": failures,
+        "instruction": (
+            f"Use nhanes-search for {source.cycle} to verify exact CDC names. "
+            "Retry only failed tables with nhanes-codebooks. Indexes start at zero."
+        ),
+    }
+    if not books:
+        code = "NHANES_MCP_FAILED" if calls else "INVALID_ARGUMENTS"
+        raise ToolExecutionError(code, f"No requested codebooks returned for {source.cycle}.",
+                                 recoverable=True, details=details)
+    return books, details
+
+
 def codebooks(arguments, context):
     study = require_context_study(context, arguments["study_id"])
     bound = require_source(study)
     source = bound.for_cycle(arguments.get("cycle"))
-    calls = [("table_codebook", {"cycle": source.cycle, "table": t}) for t in dict.fromkeys(arguments["tables"])]
-    books = provider.run_session(source, calls)
+    books, details = _request_codebooks(source, arguments["tables"])
     refs, results = [], []
     columns = set(arguments.get("columns") or [])
     offset = arguments.get("offset", 0)
     value_offset = arguments.get("value_offset", 0)
-    budget = 7200 // len(books)
+    failure_chars = len(json.dumps(details)) if details else 0
+    budget = (7200 - failure_chars) // len(books)
     for book in books:
         ref = db._save_observation(context, kind="nhanes_codebook", content=book, producer="nhanes-codebooks",
                                    summary=f"CDC {book['table']} codebook", study_id=study.study_id, source_id=source.source_id)
@@ -127,7 +167,7 @@ def codebooks(arguments, context):
     observation = ToolResult(message=json.dumps({"study_id": study.study_id, "source": source.source_id,
                          **({"plan_source": bound.source_id, "cycle": source.cycle} if bound.cycles else {}),
                          "linkage": "CDC SEQN is the participant key in tables that document it. Record grain varies by table.",
-                         "codebooks": results}), artifacts=tuple(refs))
+                         "codebooks": results, **details}), artifacts=tuple(refs))
     return record_mcp_pages(context, observation, study, source, books, arguments)
 
 
@@ -363,7 +403,7 @@ def finish_review(context, result, stored, record):
 
 def tools():
     return [
-        db._FunctionTool(ToolSpec(name="nhanes-search", description="Search CDC NHANES variable names, labels and tables over Black Swan MCP. Use brief independent terms.",
+        db._FunctionTool(ToolSpec(name="nhanes-search", description="Search CDC NHANES variable names, labels and tables over Black Swan MCP. Use brief terms, ID prefixes (3+ characters), or specific terms like interview weight, MEC weight, strata or PSU.",
                                   args_model=Search, read_only=True, interrupting=False, evidence_capabilities=("ground_schema",)), search),
         db._FunctionTool(ToolSpec(name="nhanes-codebooks", description="Inspect and register CDC codebooks before planning. Return field labels and codes. Supply columns or offset for more detail.",
                                   args_model=Codebooks, read_only=True, interrupting=False, evidence_capabilities=("ground_schema",)), codebooks),

@@ -4,6 +4,28 @@ The vendor directory contains the MIT-licensed Black Swan Causal Labs nhanes-mcp
 
 Epi-Agent launches `epi_agent.nhanes_mcp.server` over MCP stdio. The facade imports the vendored catalog by repository namespace. Metadata calls use CDC variable listings and codebook HTML. An approved extraction session uses the upstream XPT loader and exports the authorized physical columns with the original row grain. Dataset transformations and analysis belong to Epi-Agent. The upstream survey server and statistical dispatch are never started by the integration.
 
+## Codebook recovery
+
+For `nhanes-multi-cycle`, send one release in `cycle` on each search or
+codebook request. A mixed `nhanes-codebooks` result registers the successful
+tables and lists rejected names or zero-based input positions in
+`failed_tables`. Verify names for that release with `nhanes-search` and
+retry only the missing tables. A batch with no successes returns a
+recoverable error. Transport failures and approved exports still fail as a unit.
+
+Omit `source_codebooks` on a new proposal. The server binds inspected
+metadata from the same study and thread. A mismatched reference cannot
+silently replace a reviewed codebook. A new plan requires another review.
+
+Run the metadata checks with a local CDC cache containing
+`2017-2018/DEMO_J.htm` and `2017-2018/DIQ_J.htm`. Each output directory
+must be new.
+
+```sh
+.venv/bin/python scripts/smoke_nhanes_codebook_batch_real.py --cache "$NHANES_MCP_CACHE" --output /tmp/nhanes-batch
+.venv/bin/python scripts/smoke_nhanes_codebook_reference_real.py --cache "$NHANES_MCP_CACHE" --output /tmp/nhanes-reference
+```
+
 ## Public variable listing cache
 
 The Epi-Agent facade serializes listing access across processes for each CDC cycle and component. On a cache miss or interrupted listing, it uses the pinned catalog to populate a private cache, validates the returned columns and cycle/component, then atomically publishes the complete listing. A valid listing is reused as-is, and download or filesystem errors reach the caller.
@@ -18,7 +40,7 @@ The dedicated internal smoke uses the production MCP client and stdio server aga
 
 Set `EPI_NHANES_MCP_ONLY=1` to expose every release in the pinned catalog. Set `EPI_NHANES_MCP_CYCLES=all` explicitly or supply a comma-separated restriction such as `2015-2016,2017-2018`. These startup settings bind Black Swan as the sole acquisition source for those NHANES releases and disable `NHANES_MCP_DATA_DIR`. The public CDC cache remains available. When a matching NHANES package is installed and registered, its publication knowledge, study design, and overview remain available. Other studies retain their existing source configuration.
 
-The dedicated cold-cache smoke uses the compiled UI, the production FastAPI and MCP servers, and GPT-5.6 Terra through Bedrock. It creates an empty package registry and public cache in the output directory. It checks plan revision and approval, verifies acquisition from fresh CDC downloads, and independently checks the extracted cohort and survey design fields against the original XPTs. It also checks dataset approval, CSV download, native Python result review, and publication of the captured PNG. The analysis check validates every reported numeric occurrence of the requested labels against the independent reference, including counts repeated in a frequency table.
+The dedicated cold-cache smoke uses the compiled UI, the production FastAPI and MCP servers, and GPT-6.1 Terra through Bedrock. It creates an empty package registry and public cache in the output directory. It checks plan revision and approval, verifies acquisition from fresh CDC downloads, and independently checks the extracted cohort and survey design fields against the original XPTs. It also checks dataset approval, CSV download, native Python result review, and publication of the captured PNG. The analysis check validates every reported numeric occurrence of the requested labels against the independent reference, including counts repeated in a frequency table.
 
 Provide an environment root with the local Bedrock configuration, a Terra model-profile file, and a JSON scenario with the scientific requests in `question`, `plan_revision`, and `analysis_question`. The scenario is specific to the 2017–2018 diabetes workflow and revises the eligibility age to 40 through 64. The script records one attempt per output directory and retains the startup bindings, requests, review states, checkpoints, and artifacts reached during that attempt.
 

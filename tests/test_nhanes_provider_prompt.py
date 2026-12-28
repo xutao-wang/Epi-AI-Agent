@@ -159,18 +159,30 @@ def test_pooled_nhanes_guidance_distinguishes_generated_cycle_and_physical_seqn(
 
     assert "Pooled extraction generates CYCLE from each approved release and always returns it." in nhanes_rules
     assert "The generated CYCLE has no physical CDC input column." in nhanes_rules
-    assert "Omit the generated CYCLE from concepts, required_fields, and both sides of cycle_mappings columns." in nhanes_rules
+    assert "Omit SEQN and CYCLE from columns and column_map." in nhanes_rules
     assert "Give independently documented scientific fields distinct output names." in nhanes_rules
-    assert "Even when requested explicitly, declare the anchor table's SEQN as the sole required field." in nhanes_rules
-    assert "Do not add SEQN to concepts." in nhanes_rules
-    assert "Map SEQN to SEQN" in nhanes_rules
+    assert "The server adds the anchor SEQN and joins on SEQN." in nhanes_rules
+    assert "cycle_mappings" not in nhanes_rules
 
 
-def test_save_plan_schema_describes_generated_cycle():
+def test_release_rules_belong_to_the_enabled_provider_only():
     from epi_agent.db_rag.tools import SaveDatasetPlanArguments
 
     plan_schema = SaveDatasetPlanArguments.model_json_schema()["$defs"]["DatasetPlan"]["properties"]
     mapping = plan_schema["cycle_mappings"]["description"]
     required = plan_schema["required_fields"]["description"]
-    assert "CYCLE is generated" in mapping and "Exclude it from mappings" in mapping
-    assert "For NHANES MCP use only the anchor SEQN." in required and "Omit generated CYCLE" in required
+    assert "inspected physical inputs" in mapping
+    assert "requested observational unit" in required
+    assert not any(token in mapping + required for token in ("NHANES", "SEQN", "CYCLE"))
+    for enabled in (False, True):
+        prompt = build_general_system_prompt(include_db_rag=True, include_nhanes=enabled)
+        assert ("Omit SEQN and CYCLE from columns and column_map." in prompt) is enabled
+        assert ("The server adds the anchor SEQN and joins on SEQN." in prompt) is enabled
+
+
+def test_design_field_guidance_is_specific_to_nhanes():
+    for enabled in (False, True):
+        prompt = build_general_system_prompt(include_db_rag=True, include_nhanes=enabled)
+        normalized = " ".join(prompt.split())
+        assert ("applicable survey weight, strata and PSU fields" in normalized) is enabled
+        assert "supporting variables unless the user requested them" not in normalized

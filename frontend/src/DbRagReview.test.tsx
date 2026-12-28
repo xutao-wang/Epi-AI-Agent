@@ -81,6 +81,31 @@ function interrupt(): DatasetPlanInterrupt {
 }
 
 describe("DbRagReview", () => {
+  it("shows the saved row definition and how visits are combined without changing approval", () => {
+    const review = interrupt();
+    const field = (column: string) => ({ source: "db", table: "Visits", column });
+    const group = { source: "db", table: "Visits", group_by: [field("participant")] };
+    review.view.row_definition = "One row per contact";
+    review.view.reductions = [
+      { ...group, strategy: "any_match", filters: [{ description: "Missed dose",
+        value_constraints: [{ ...field("missed"), operator: "=", value: "Yes" }] }] },
+      { ...group, strategy: "aggregate", aggregates: [{ field: field("day"), function: "count" }] },
+      { ...group, strategy: "first", order_by: field("day"), tie_breakers: [field("time")] },
+    ];
+    const onDecision = vi.fn();
+    render(<DbRagReview interrupt={review} onDecision={onDecision} reviewMode="all" />);
+    expect(screen.getByText("One row per contact")).toBeVisible();
+    const section = screen.getByRole("region", { name: "Repeated records" });
+    expect(section).toHaveTextContent(/Visits.*participant/);
+    expect(section).toHaveTextContent(/any record.*missed = Yes/i);
+    expect(section).toHaveTextContent(/count.*day/i);
+    expect(section).toHaveTextContent(/first.*day.*time/i);
+    fireEvent.click(screen.getByRole("button", { name: "Approve plan and extract" }));
+    expect(onDecision).toHaveBeenCalledWith({ action: "approve", selected_column_keys: [
+      "report::baseline::age", "report::outcomes::recurrence",
+    ] });
+  });
+
   it("reads the typed view and approves selected keys", () => {
     const onDecision = vi.fn();
     render(
@@ -92,6 +117,8 @@ describe("DbRagReview", () => {
     expect(screen.getByText("Create a tuberculosis recurrence cohort."))
       .toBeInTheDocument();
     expect(screen.getByText("Use baseline records.")).toBeInTheDocument();
+    expect(screen.queryByText("Repeated records")).not.toBeInTheDocument();
+    expect(screen.queryByText("Unit of analysis")).not.toBeInTheDocument();
     expect(screen.getByText("Baseline · SUBJECT_ID")).toBeInTheDocument();
     expect(screen.queryByText(/report_duckdb/)).not.toBeInTheDocument();
     const reviewActions = document.querySelector<HTMLDivElement>(

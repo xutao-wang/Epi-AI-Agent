@@ -145,12 +145,16 @@ def json_syntax_diagnostic(raw: str) -> dict[str, Any]:
 class ToolRegistry:
     def __init__(self, tools: Iterable[AgentTool] = ()) -> None:
         self._tools: dict[str, AgentTool] = {}
+        self._aliases: dict[str, AgentTool] = {}
         for tool in tools:
             self.register(tool)
 
     def register(self, tool: AgentTool) -> None:
-        if tool.spec.name in self._tools:
-            raise ValueError(f"Duplicate tool name: {tool.spec.name}")
+        names = (tool.spec.name, *tool.spec.aliases)
+        for name in names:
+            if name in self._tools or name in self._aliases or names.count(name) > 1:
+                raise ValueError(f"Duplicate tool name: {name}")
+        self._aliases.update(dict.fromkeys(tool.spec.aliases, tool))
         self._tools[tool.spec.name] = tool
 
     def tools(self) -> tuple[AgentTool, ...]:
@@ -162,13 +166,19 @@ class ToolRegistry:
         arguments: dict[str, Any],
         *,
         context: ToolContext,
+        from_model: bool = False,
     ) -> ToolResult:
         tool = self._require_tool(name)
-
+        # Only direct historical replays can use retired aliases and schemas.
+        if from_model and name != tool.spec.name:
+            raise ToolExecutionError(
+                "UNKNOWN_TOOL", f"Use {tool.spec.name} with its advertised arguments.", recoverable=True
+            )
+        model = tool.spec.args_model if from_model else tool.spec.input_model(arguments)
         try:
-            validated = tool.spec.args_model.model_validate(arguments, context=context)
+            validated = model.model_validate(arguments, context=context)
         except ValidationError as error:
-            schema = tool.spec.args_model.model_json_schema()
+            schema = model.model_json_schema()
             issues = []
             for item in error.errors(
                 include_url=True,
@@ -230,7 +240,7 @@ class ToolRegistry:
         ]
 
     def _require_tool(self, name: str) -> AgentTool:
-        tool = self._tools.get(name)
+        tool = self._tools.get(name) or self._aliases.get(name)
         if tool is None:
             raise ToolExecutionError(
                 "UNKNOWN_TOOL",

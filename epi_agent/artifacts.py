@@ -153,10 +153,10 @@ class PlanRelationshipKeyPair(BaseModel):
 
 def _reject_unexpected_join_fields(paths: list[str]) -> None:
     raise ToolExecutionError(
-        "NHANES_PLAN_UNSUPPORTED", "NHANES joins support only documented SEQN endpoints.",
+        "PLAN_JOIN_UNSUPPORTED", "Join endpoints must use only the documented reference fields.",
         recoverable=True,
         details={
-            "issues": [{"path": path, "repair": "Unsupported field in a documented SEQN endpoint."} for path in paths],
+            "issues": [{"path": path, "repair": "Unsupported field in a join endpoint."} for path in paths],
             "instruction": "Preserve the requested join conditions. Use dbrag-save_dataset_plan only if a supported "
                            "construct expresses them exactly. Otherwise clarify the semantics or explain the limitation.",
         },
@@ -173,18 +173,18 @@ class PlanOperation(BaseModel):
     description: str = Field(default="", description="Optional human-readable explanation of the operation.")
     join_type: str | None = Field(default=None, description="For joins, specify left or inner participant/row retention.")
     source: str | None = Field(default=None, description="Exact plan source ID for the operation and its join keys.")
-    left_table: str | None = Field(default=None, description="Joined table on the left. Pooled NHANES uses a logical table name.")
-    right_table: str | None = Field(default=None, description="Table to join on the right. Pooled NHANES uses a logical table name.")
+    left_table: str | None = Field(default=None, description="Joined table on the left. Use the logical table name for pooled sources.")
+    right_table: str | None = Field(default=None, description="Table to join on the right. Use the logical table name for pooled sources.")
     key_pairs: list[PlanRelationshipKeyPair] = Field(
-        default_factory=list, description="Exact left_column/right_column pairs. NHANES uses one SEQN-to-SEQN pair."
+        default_factory=list, description="Exact left_column/right_column pairs supported by the selected source."
     )
     field_refs: list[PlanFieldReference] = Field(
-        default_factory=list, description="Supporting field references. Optional NHANES join references identify SEQN on either endpoint."
+        default_factory=list, description="Supporting field references for the documented join endpoints."
     )
     relationship_artifact_id: str | None = None
     relationship_artifact_version: int | None = Field(default=None, ge=1)
 
-    # Retain paths, never values, until the enclosing plan identifies the provider.
+    # Retain paths, never values, for diagnostics on the enclosing plan.
     # Private attributes do not change the historical SQL artifact representation.
     _unknown_join_fields: tuple[str, ...] = PrivateAttr(default=())
 
@@ -199,7 +199,7 @@ class PlanOperation(BaseModel):
                     if isinstance(ref, dict):
                         paths.extend(f"{name}[{position}].{key}" for key in ref if key not in model.model_fields)
             op._unknown_join_fields = tuple(paths)
-        if info.field_name is None and (op.source or "").startswith("blackswan-") and op._unknown_join_fields:
+        if info.field_name is None and op.source and op._unknown_join_fields:
             _reject_unexpected_join_fields(list(op._unknown_join_fields))
         return op
 
@@ -217,20 +217,20 @@ class PlanOperation(BaseModel):
         }.get(normalized, normalized or None)
 
 
-class NhanesTableMapping(BaseModel):
+class ReleaseTableMapping(BaseModel):
     model_config = ConfigDict(extra="forbid")
     table: str = Field(pattern=r"^[A-Z][A-Z0-9_]{0,39}$")
     columns: dict[str, str]
     compatibility: str = Field(min_length=1, max_length=1200, description="Reviewed compatibility of definitions, units and coded values.")
 
 
-class NhanesCycleMapping(BaseModel):
+class ReleaseMapping(BaseModel):
     model_config = ConfigDict(extra="forbid")
     cycle: str
-    tables: dict[str, NhanesTableMapping]
+    tables: dict[str, ReleaseTableMapping]
 
 
-class NhanesPoolDerivation(BaseModel):
+class PoolDerivation(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     kind: Literal["scaled_weight", "cycle_stratum"]
     input_column: str = Field(description="Reviewed original output retained in the dataset.")
@@ -239,14 +239,13 @@ class NhanesPoolDerivation(BaseModel):
 
 
 class DatasetPlan(BaseModel):
-    cycle_mappings: list[NhanesCycleMapping] = Field(default_factory=list, exclude_if=lambda v: not v,
+    cycle_mappings: list[ReleaseMapping] = Field(default_factory=list, exclude_if=lambda v: not v,
         description=(
-            "Ordered releases of nhanes-multi-cycle. Each maps logical tables/fields to inspected physical inputs. "
-            "CYCLE is generated from the approved release and always returned in pooled output. Exclude it from mappings."
+            "Ordered releases for a pooled source. Map logical tables and fields to inspected physical inputs."
         ))
-    pool_derivations: list[NhanesPoolDerivation] = Field(default_factory=list, exclude_if=lambda v: not v)
+    pool_derivations: list[PoolDerivation] = Field(default_factory=list, exclude_if=lambda v: not v)
     source_codebooks: dict[str, str] = Field(default_factory=dict, exclude_if=lambda value: not value,
-        description="Server-generated immutable CDC codebook references for Black Swan plans. Omit when proposing a plan.")
+        description="Server-generated immutable provider codebook references. Omit when proposing a plan.")
     study_id: str = Field(min_length=1)
     goal: str
     row_definition: str = ""
@@ -259,8 +258,7 @@ class DatasetPlan(BaseModel):
     required_fields: list[PlanField] = Field(
         default_factory=list,
         description=(
-            "Canonical output identifiers for the requested observational unit. "
-            "For NHANES MCP use only the anchor SEQN. Omit generated CYCLE from pooled plan inputs."
+            "Canonical output identifiers for the requested observational unit."
         ),
     )
     operations: list[PlanOperation] = Field(
@@ -269,8 +267,7 @@ class DatasetPlan(BaseModel):
             "Structured runtime operations. Plans selecting multiple tables "
             "must provide a connected set of explicit, evidence-backed join "
             "operations and declare endpoint keys in key_pairs. In SQL study plans "
-            "include both endpoint keys in plan fields. For NHANES include only the "
-            "anchor SEQN in required_fields and keep join keys out of concept outputs."
+            "include both endpoint keys in plan fields."
         ),
     )
     filters: list[PlanFilter] = Field(
@@ -287,21 +284,22 @@ class DatasetPlan(BaseModel):
 
     @model_validator(mode="after")
     def check_join_references(self, info: ValidationInfo):
-        paths = [f"operations[{i}].{path}" for i, op in enumerate(self.operations) for path in op._unknown_join_fields]
-        if not paths:
-            return self
-        from epi_agent.nhanes_mcp.provider import source_for_plan
+        paths = []
+        for i, op in enumerate(self.operations):
+            if not op._unknown_join_fields:
+                continue
+            # Legacy SQL select_base annotations are non-executable. Never
+            # silently drop a predicate on a join or on a provider plan.
+            if (op.name == "select_base" and not op.join_type and not op.right_table
+                    and isinstance(info.context, ToolContext)):
+                from epi_agent.optional_provider import source_for
 
-        if isinstance(info.context, ToolContext):
-            study = info.context.studies.get(self.study_id)
-            nhanes = study and source_for_plan(study, self)
-        else:
-            # Direct construction/replay has the declared provider identities only.
-            from epi_agent.db_rag.tools import _plan_reference_keys
-            nhanes = (self.cycle_mappings or self.source_codebooks
-                      or any(s.startswith("blackswan-") for s, _, _ in _plan_reference_keys(self))
-                      or any((op.source or "").startswith("blackswan-") for op in self.operations))
-        if nhanes:
+                study = info.context.studies.get(self.study_id)
+                source = study.data_sources.get(op.source) if study else None
+                if source is not None and source is not source_for(study):
+                    continue
+            paths.extend(f"operations[{i}].{path}" for path in op._unknown_join_fields)
+        if paths:
             _reject_unexpected_join_fields(paths)
         return self
 
@@ -312,6 +310,14 @@ class DatasetPlan(BaseModel):
         if not normalized:
             raise ValueError("study_id must not be blank")
         return normalized
+
+
+def plan_package_matches(stored: StoredArtifact, package_version: str) -> bool:
+    """An unversioned draft can be revalidated, never used as a versioned approval."""
+    version = stored.provenance.get("package_version")
+    if version is None and stored.status in {"draft", "pending_review"}:
+        return True
+    return (version or "") == package_version
 
 
 def is_plan_review_revision_reference(stored: StoredArtifact) -> bool:

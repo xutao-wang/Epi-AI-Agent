@@ -261,7 +261,8 @@ def test_pooled_save_explains_generated_cycle_misuse(pooled_demographics_plan, p
         registry.invoke("dbrag-save_dataset_plan", {"plan": raw}, context=ctx)
     assert rejected.value.code == "NHANES_PLAN_UNSUPPORTED" and rejected.value.recoverable
     instruction = rejected.value.details["instruction"]
-    assert all(name in instruction for name in ("concepts", "required_fields", "cycle_mappings", "output"))
+    assert all(name in instruction for name in ("columns", "column_map", "plan.cycles", "output"))
+    assert not any(name in instruction for name in ("concepts", "required_fields", "cycle_mappings"))
     assert "Preserve the requested cohort" in instruction
     assert raw == submitted and ctx.artifact_store.snapshot() == state and not exports
 
@@ -438,9 +439,11 @@ def test_published_join_contract_matches_native_save(pooled_bmi_plan):
     from epi_agent.nhanes_mcp.guidance import NHANES_GUIDANCE
 
     ctx, registry, plan, _, _ = pooled_bmi_plan
-    example_line, = [line for line in NHANES_GUIDANCE.splitlines() if line.startswith('{"name": "join"')]
-    plan["operations"] = [json.loads(example_line)]
-    registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=ctx)
+    example_line, = [line for line in NHANES_GUIDANCE.splitlines() if line.startswith('{"plan":')]
+    ref, = registry.invoke("dbrag-save_dataset_plan", json.loads(example_line), context=ctx).artifacts
+    operation, = ctx.artifact_store.require(ref).content["operations"]
+    assert operation["join_type"] == "left"
+    assert operation["key_pairs"] == [{"left_column": "SEQN", "right_column": "SEQN"}]
     schema = PlanOperation.model_json_schema()["properties"]
     for key in ("name", "source", "join_type", "left_table", "right_table", "key_pairs"):
         assert schema[key].get("description"), key
@@ -556,3 +559,54 @@ def test_multi_join_repair_preserves_submitted_left_table_and_order(pooled_bmi_p
     draft = registry.invoke("dbrag-save_dataset_plan", {"plan": raw}, context=ctx).artifacts[0]
     registry.invoke("dbrag-validate_dataset_plan", {"plan_id": draft.id, "plan_version": draft.version}, context=ctx)
     assert not exports
+
+
+def test_compact_pooled_preparation_executes_reviewed_choices(pooled_bmi_plan):
+    ctx, registry, _, exports, frames = pooled_bmi_plan
+    cycles = ["2015-2016", "2017-2018"]
+    plan = dict(study_id="nhanes-multi-cycle", goal="BMI in adults 40 and older", cycles=cycles,
+                predicates=[dict(description="Age at least 40", predicate="AGE >= 40",
+                                 references={"DEMO_I": ["AGE"]})],
+                tables=[
+                    dict(names=["DEMO_I", "DEMO_J"], columns=["RIAGENDR"], join="anchor",
+                         column_map={"AGE": ["RIDAGEYR", "RIDAGEYR"]}, compatibility="Age in years and sex codes"),
+                    dict(names=["BMX_I", "BMX_J"], columns=["BMXBMI"], join="left",
+                         aggregate={"BMXBMI": "avg"}, aliases={"BMXBMI": "MEAN_BMI"}, compatibility="BMI in kg/m2"),
+                ])
+    _, approved = _approve_native(ctx, registry, plan)
+    assert not exports
+    actual = pd.read_parquet(_extract_native(ctx, registry, approved).content["path"])
+    expected = []
+    for cycle, suffix in zip(cycles, "IJ"):
+        demo = frames[cycle, "DEMO_" + suffix]
+        people = demo.loc[demo.RIDAGEYR.ge(40), ["SEQN", "RIAGENDR"]]
+        bmi = frames[cycle, "BMX_" + suffix].groupby("SEQN").BMXBMI.mean().rename("MEAN_BMI")
+        rows = people.merge(bmi, on="SEQN", how="left")
+        rows.insert(0, "CYCLE", cycle)
+        expected.append(rows)
+    pd.testing.assert_frame_equal(actual, pd.concat(expected, ignore_index=True), check_dtype=False)
+
+
+def test_live_pooled_repairs_use_advertised_plan_fields(pooled_demographics_plan):
+    ctx, registry, _, exports, _ = pooled_demographics_plan
+    table = dict(names=["DEMO_I", "DEMO_J"], columns=["RIDAGEYR", "RIAGENDR"], join="anchor",
+                 compatibility="Same age and sex coding.", aliases={"RIDAGEYR": "CYCLE"})
+    plan = dict(study_id="nhanes-multi-cycle", goal="Pool adults by release and sex",
+                cycles=["2015-2016", "2017-2018"], tables=[table])
+
+    def save():
+        return registry.invoke("dbrag-save_dataset_plan", {"plan": plan}, context=ctx, from_model=True)
+
+    with pytest.raises(ToolExecutionError) as error:
+        save()
+    instruction = error.value.details["instruction"]
+    assert "aliases" in instruction and "plan.cycles" in instruction
+    assert "cycle_mappings" not in instruction
+    table.pop("aliases")
+    plan["predicates"] = [dict(description="Adults", predicate="RIDAGEYR >= 20",
+                               references={"DEMO_I": ["RIDAGEYR", "RIAGENDR"]})]
+    with pytest.raises(ToolExecutionError) as error:
+        save()
+    assert "references" in str(error.value) and "referenced_columns" not in str(error.value)
+    plan["predicates"][0]["references"]["DEMO_I"] = ["RIDAGEYR"]
+    assert save().artifacts and not exports

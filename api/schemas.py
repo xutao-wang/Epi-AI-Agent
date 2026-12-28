@@ -200,6 +200,8 @@ class DatasetPlanReviewView(BaseModel):
 
     dataset_title: str
     goal: str
+    row_definition: str = ""
+    reductions: list[dict[str, Any]] = Field(default_factory=list)
     cycles: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     technical_details: str = ""

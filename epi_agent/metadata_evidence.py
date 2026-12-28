@@ -45,7 +45,7 @@ def uses_assessed_clarification(tool_calls, artifacts):
 
 def source_binding_is_current(item, study):
     """Resolve the source identities carried by each metadata provider's exact artifact."""
-    from epi_agent.nhanes_mcp.provider import BlackSwanSource, source_for
+    from epi_agent.optional_provider import is_nhanes_source, source_for
 
     content = item.content
     if item.kind == "catalog_search":
@@ -63,7 +63,7 @@ def source_binding_is_current(item, study):
                 and item.provenance.get("source_id", source.source_id) == source.for_cycle(content["cycle"]).source_id
                 and study.data_sources.get(source.source_id) is source)
     return bool(ids) and all(isinstance(i, str) and i in study.data_sources
-                             and not isinstance(study.data_sources[i], BlackSwanSource) for i in ids)
+                             and not is_nhanes_source(study.data_sources[i]) for i in ids)
 
 
 def _record(context, ref, study_id, page):

@@ -33,9 +33,9 @@ def hosted_runtime():
     }
 
 
-def interrupt_runtime(runtime):
+def interrupt_view(runtime, code="print(55)"):
     store = StateArtifactStore()
-    run = AnalysisRun(method="custom_python", specification={"code": "print(55)"},
+    run = AnalysisRun(method="custom_python", specification={"code": code, "analysis_goal": "g" * 9000},
                       output_text="55\n", runtime=runtime)
     reference = save_analysis_run(store, run, thread_id="thread", status="pending_review")
     context = ToolContext(studies=StudyRegistry(), artifact_store=store, thread_id="thread", policy=None)
@@ -59,7 +59,23 @@ def interrupt_runtime(runtime):
     # Review is suspended and durable evidence remains unchanged.
     assert store.require(reference).status == "pending_review"
     assert store.require(reference).content["runtime"] == runtime
-    return projected["view"]["runtime"]
+    assert store.require(reference).content["specification"]["code"] == code
+    return projected["view"]
+
+
+def interrupt_runtime(runtime):
+    return interrupt_view(runtime)["runtime"]
+
+
+@pytest.mark.parametrize("size", [8000, 8001, 9755, 100_000, 100_001])
+def test_review_code_is_bounded_independently_of_metadata(size):
+    suffix = "\nprint('end of analysis')\n"
+    code = "#" + "λ" * (size - len(suffix) - 1) + suffix
+    spec = interrupt_view(hosted_runtime(), code)["specification"]
+    assert len(spec["code"]) == min(size, 100_000)
+    assert spec["code"] == code[:100_000]
+    assert spec["code_truncated"] is (size > 100_000)
+    assert len(spec["analysis_goal"]) == 8000
 
 
 def test_hosted_runtime_survives_real_review_interrupt_and_api_projection():
